@@ -32,6 +32,7 @@ import {
 } from './validation/constants.js';
 import { discoverSpecFiles } from '../utils/spec-discovery.js';
 import { FileSystemUtils } from '../utils/file-system.js';
+import { formatLocalDate } from '../utils/date.js';
 import { assertSpecFileWithin } from '../utils/spec-path-containment.js';
 import { matchLineEnding } from '../utils/line-endings.js';
 
@@ -173,7 +174,7 @@ export async function findSpecUpdates(changeDir: string, mainSpecsDir: string): 
 export async function buildUpdatedSpec(
   update: SpecUpdate,
   changeName: string,
-  options: { silent?: boolean } = {}
+  options: { silent?: boolean; archivedOn?: string } = {}
 ): Promise<{
   rebuilt: string;
   counts: { added: number; modified: number; removed: number; renamed: number };
@@ -225,6 +226,7 @@ export async function buildUpdatedSpec(
   // Read change spec content (delta-format expected)
   assertTrustedSpecPath(update.sourceRoot, update.source);
   const changeContent = await fs.readFile(update.source, 'utf-8');
+  const archivedOn = options.archivedOn ?? archiveDateStamp();
 
   // Parse deltas from the change spec file
   const plan = parseDeltaSpec(changeContent);
@@ -422,12 +424,18 @@ export async function buildUpdatedSpec(
       );
     }
     isNewSpec = true;
-    targetContent = buildSpecSkeleton(specName, changeName, deltaPurpose);
+    targetContent = buildSpecSkeleton(specName, changeName, deltaPurpose, {
+      archivedOn,
+      deltaContent: changeContent,
+    });
     const overview = deltaPurpose ? readableOverview(targetContent, specName) : null;
     if (deltaPurpose && !overview) {
       // Keep the placeholder rather than turning this into a failure: these
       // deltas archived cleanly before the Purpose carry-over existed.
-      targetContent = buildSpecSkeleton(specName, changeName);
+      targetContent = buildSpecSkeleton(specName, changeName, undefined, {
+        archivedOn,
+        deltaContent: changeContent,
+      });
       warn(
         `${specName} - delta Purpose ignored (it would leave the new spec unreadable); wrote the placeholder Purpose instead.`
       );
@@ -666,12 +674,16 @@ export async function buildUpdatedSpec(
   // glued the heading to the Purpose paragraph and the first requirement, so
   // every archive rewrote a well-formatted spec into that shape. Separate
   // non-empty slices with one blank line instead.
-  const rebuilt =
+  const assembled =
     collapseBlankRunsOutsideFences(
       [parts.before.trimEnd(), parts.headerLine, reqBody, parts.after.trim()]
         .filter((s) => s !== '')
         .join('\n\n')
     ).trimEnd() + '\n';
+
+  // Record this change in the spec's frontmatter `sources:` list. No-op when the
+  // spec has no frontmatter or no `sources:` key, and idempotent on re-archive.
+  const rebuilt = appendArchiveSource(assembled, changeName, archivedOn);
 
   return {
     rebuilt,
@@ -688,7 +700,7 @@ export async function buildUpdatedSpec(
     // is discarded with it, so a rebuilt-body scan only ever sees headings above
     // the first requirement - it would veto `### Notes` written before the
     // requirements and miss the identical heading written after them.
-    unaccountedContent: contentTheMergeCannotName(parts),
+    unaccountedContent: isNewSpec ? [] : contentTheMergeCannotName(parts),
   };
 }
 
@@ -1454,15 +1466,127 @@ function readableOverview(skeleton: string, specName: string): string | null {
 }
 
 /**
+ * Today's date as YYYY-MM-DD in the process's local time zone — the same date
+ * the archive directory name uses (`formatLocalDate` in archive.ts).
+ */
+export function archiveDateStamp(now: Date = new Date()): string {
+  return formatLocalDate(now);
+}
+
+/** A parsed leading `---` frontmatter block, if the document has one. */
+interface FrontmatterParts {
+  /** Frontmatter body lines, without the delimiters. Empty when absent. */
+  lines: string[];
+  /** Everything after the closing delimiter. Whole document when absent. */
+  body: string;
+  present: boolean;
+}
+
+export function parseLeadingFrontmatter(content: string): FrontmatterParts {
+  const normalized = content.replace(/\r\n?/g, '\n');
+  if (!normalized.startsWith('---\n')) {
+    return { lines: [], body: content, present: false };
+  }
+  const end = normalized.indexOf('\n---\n', 3);
+  if (end === -1) {
+    // Unterminated block — treat as ordinary content rather than guessing.
+    return { lines: [], body: content, present: false };
+  }
+  return {
+    lines: normalized.slice(4, end).split('\n'),
+    body: normalized.slice(end + 5),
+    present: true,
+  };
+}
+
+/** The `sources:` entry an archived change contributes to a capability spec. */
+export function archiveSourceEntry(changeName: string, archivedOn: string): string {
+  return `${changeName} (archived ${archivedOn})`;
+}
+
+/**
+ * Append this change to the spec's frontmatter `sources:` list.
+ *
+ * Deliberately conservative and convention-agnostic:
+ * - no leading frontmatter, or no `sources:` key → returns the input unchanged,
+ *   byte for byte. Projects that do not use frontmatter see no difference.
+ * - the entry is already present → unchanged, so re-running archive after a
+ *   partial failure cannot duplicate it.
+ *
+ * Edited line-wise rather than round-tripped through the YAML serialiser: a
+ * round-trip would reformat unrelated keys in every spec it touches.
+ */
+export function appendArchiveSource(
+  content: string,
+  changeName: string,
+  archivedOn: string
+): string {
+  const fm = parseLeadingFrontmatter(content);
+  if (!fm.present) return content;
+
+  const entry = archiveSourceEntry(changeName, archivedOn);
+  const sourcesIndex = fm.lines.findIndex((line) => /^sources:\s*$/.test(line));
+  if (sourcesIndex === -1) return content;
+
+  // Collect the existing list items directly under `sources:`.
+  let end = sourcesIndex + 1;
+  let indent = '  ';
+  let sawItem = false;
+  while (end < fm.lines.length) {
+    const match = fm.lines[end].match(/^(\s+)-\s+(.*)$/);
+    if (!match) break;
+    if (!sawItem) {
+      indent = match[1];
+      sawItem = true;
+    }
+    if (match[2].trim() === entry) return content; // already recorded
+    end++;
+  }
+
+  const updated = [...fm.lines];
+  updated.splice(end, 0, `${indent}- ${entry}`);
+  return `---\n${updated.join('\n')}\n---\n${fm.body}`;
+}
+
+/**
  * Build a skeleton spec for new capabilities. When the delta spec authored a
  * `## Purpose`, carry it over instead of the TBD placeholder (#1413) - archive
  * invents the Purpose for a brand-new main spec either way, and the author's
  * own wording beats a placeholder they then have to hand-edit.
+ *
+ * Emits the frontmatter (`type: capability`, `id`, `sources`) so a freshly
+ * created capability spec is not left for a human to hand-patch afterwards.
+ * `module` / `scope` are carried over from the delta spec when declared.
  */
-export function buildSpecSkeleton(specFolderName: string, changeName: string, purpose?: string): string {
+export function buildSpecSkeleton(
+  specFolderName: string,
+  changeName: string,
+  purpose?: string,
+  options: { archivedOn?: string; deltaContent?: string } = {}
+): string {
   const titleBase = specFolderName;
   const purposeBody =
     purpose?.trim() ||
     `${PURPOSE_PLACEHOLDER_PREFIX}${changeName}${PURPOSE_PLACEHOLDER_SUFFIX}`;
-  return `# ${titleBase} Specification\n\n## Purpose\n\n${purposeBody}\n\n## Requirements\n`;
+
+  const archivedOn = options.archivedOn ?? archiveDateStamp();
+  const carried: string[] = [];
+  if (options.deltaContent) {
+    const deltaFm = parseLeadingFrontmatter(options.deltaContent);
+    for (const key of ['module', 'scope']) {
+      const line = deltaFm.lines.find((l) => new RegExp(`^${key}:\\s+\\S`).test(l));
+      if (line) carried.push(line);
+    }
+  }
+  const frontmatter = [
+    '---',
+    'type: capability',
+    `id: ${specFolderName}`,
+    ...carried,
+    'sources:',
+    `  - ${archiveSourceEntry(changeName, archivedOn)}`,
+    '---',
+  ].join('\n');
+
+  return `${frontmatter}\n# ${titleBase} Specification\n\n## Purpose\n\n${purposeBody}\n\n## Requirements\n`;
 }
