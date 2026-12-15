@@ -1,6 +1,5 @@
 import { promises as fs } from 'fs';
 import path from 'path';
-import { getChangesDir } from './change-utils.js';
 import { discoverSpecFiles } from './spec-discovery.js';
 
 /**
@@ -15,7 +14,7 @@ import { discoverSpecFiles } from './spec-discovery.js';
  * all (#1161).
  */
 export async function getActiveChangeIds(root: string = process.cwd()): Promise<string[]> {
-  const changesPath = getChangesDir(root);
+  const changesPath = path.join(root, 'openspec', 'changes');
   try {
     const entries = await fs.readdir(changesPath, { withFileTypes: true });
     return entries
@@ -42,7 +41,7 @@ export async function getSpecIds(root: string = process.cwd()): Promise<string[]
  * gating on it hid those entries from shell completion.
  */
 export async function getArchivedChangeIds(root: string = process.cwd()): Promise<string[]> {
-  const archivePath = path.join(getChangesDir(root), 'archive');
+  const archivePath = path.join(root, 'openspec', 'changes', 'archive');
   try {
     const entries = await fs.readdir(archivePath, { withFileTypes: true });
     return entries

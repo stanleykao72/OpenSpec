@@ -5,8 +5,6 @@ import { getGlobalDataDir } from '../global-config.js';
 import { FileSystemUtils } from '../../utils/file-system.js';
 import { parseSchema, SchemaValidationError } from './schema.js';
 import type { SchemaYaml } from './types.js';
-import type { LoadedPlugin } from '../plugin/types.js';
-import { getLoadedPlugins } from '../plugin/context.js';
 
 /**
  * Error thrown when loading a schema fails.
@@ -22,11 +20,23 @@ export class SchemaLoadError extends Error {
   }
 }
 
+let packageSchemasDirOverride: (() => string) | undefined;
+
+/**
+ * Points the built-in schemas at another directory. The standalone binary has
+ * no package directory on disk, so it passes a function that extracts its
+ * embedded schemas; it runs only when a command first needs them.
+ */
+export function setPackageSchemasDir(resolveDir: () => string): void {
+  packageSchemasDirOverride = resolveDir;
+}
+
 /**
  * Gets the package's built-in schemas directory path.
  * Uses import.meta.url to resolve relative to the current module.
  */
 export function getPackageSchemasDir(): string {
+  if (packageSchemasDirOverride) return packageSchemasDirOverride();
   const currentFile = fileURLToPath(import.meta.url);
   // Navigate from dist/core/artifact-graph/ to package root's schemas/
   return path.join(path.dirname(currentFile), '..', '..', '..', 'schemas');
@@ -136,8 +146,7 @@ function getSchemaCandidateDir(schemasDir: string, name: string): string | null 
  */
 export function getSchemaDir(
   name: string,
-  projectRoot?: string,
-  loadedPlugins?: LoadedPlugin[]
+  projectRoot?: string
 ): string | null {
   if (
     name.length === 0 ||
@@ -159,25 +168,13 @@ export function getSchemaDir(
     }
   }
 
-  // 2. Check plugin-provided schemas (in whitelist order)
-  if (loadedPlugins) {
-    for (const plugin of loadedPlugins) {
-      if (plugin.manifest.schemas?.includes(name)) {
-        const pluginSchemaDir = getSchemaCandidateDir(path.join(plugin.dir, 'schemas'), name);
-        if (pluginSchemaDir) {
-          return pluginSchemaDir;
-        }
-      }
-    }
-  }
-
-  // 3. Check user override directory
+  // 2. Check user override directory
   const userDir = getSchemaCandidateDir(getUserSchemasDir(), name);
   if (userDir) {
     return userDir;
   }
 
-  // 4. Check package built-in directory
+  // 3. Check package built-in directory
   const packageDir = getSchemaCandidateDir(getPackageSchemasDir(), name);
   if (packageDir) {
     return packageDir;
@@ -202,21 +199,36 @@ export function getSchemaDir(
  * @returns The resolved schema object
  * @throws Error if schema is not found in any location
  */
-export function resolveSchema(name: string, projectRoot?: string, loadedPlugins?: LoadedPlugin[]): SchemaYaml {
+export function resolveSchema(name: string, projectRoot?: string): SchemaYaml {
+  return loadSchemaFromDir(resolveSchemaDir(name, projectRoot));
+}
+
+/**
+ * Resolves a schema name to the folder it's in, like `resolveSchema`.
+ *
+ * @throws Error if schema is not found in any location
+ */
+export function resolveSchemaDir(name: string, projectRoot?: string): string {
   // Normalize name (remove .yaml extension if provided)
   const normalizedName = name.replace(/\.ya?ml$/, '');
 
-  // Auto-load plugins if projectRoot is provided but plugins are not
-  const plugins = loadedPlugins ?? (projectRoot ? getLoadedPlugins(projectRoot) : undefined);
-
-  const schemaDir = getSchemaDir(normalizedName, projectRoot, plugins);
+  const schemaDir = getSchemaDir(normalizedName, projectRoot);
   if (!schemaDir) {
-    const availableSchemas = listSchemas(projectRoot, plugins);
+    const availableSchemas = listSchemas(projectRoot);
     throw new Error(
       `Schema '${normalizedName}' not found. Available schemas: ${availableSchemas.join(', ')}`
     );
   }
 
+  return schemaDir;
+}
+
+/**
+ * Loads the schema in a folder.
+ *
+ * @param schemaDir - The folder that has the schema's schema.yaml
+ */
+export function loadSchemaFromDir(schemaDir: string): SchemaYaml {
   const schemaPath = path.join(schemaDir, 'schema.yaml');
 
   // Load and parse the schema
@@ -257,7 +269,7 @@ export function resolveSchema(name: string, projectRoot?: string, loadedPlugins?
  *
  * @param projectRoot - Optional project root directory for project-local schema resolution
  */
-export function listSchemas(projectRoot?: string, loadedPlugins?: LoadedPlugin[]): string[] {
+export function listSchemas(projectRoot?: string): string[] {
   const schemas = new Set<string>();
 
   // Add package built-in schemas
@@ -281,20 +293,6 @@ export function listSchemas(projectRoot?: string, loadedPlugins?: LoadedPlugin[]
         const schemaPath = path.join(userDir, entry.name, 'schema.yaml');
         if (fs.existsSync(schemaPath)) {
           schemas.add(entry.name);
-        }
-      }
-    }
-  }
-
-  // Add plugin-provided schemas
-  if (loadedPlugins) {
-    for (const plugin of loadedPlugins) {
-      if (plugin.manifest.schemas) {
-        for (const schemaName of plugin.manifest.schemas) {
-          const pluginSchemaPath = path.join(plugin.dir, 'schemas', schemaName, 'schema.yaml');
-          if (fs.existsSync(pluginSchemaPath)) {
-            schemas.add(schemaName);
-          }
         }
       }
     }
@@ -325,7 +323,7 @@ export interface SchemaInfo {
   name: string;
   description: string;
   artifacts: string[];
-  source: 'project' | 'plugin' | 'user' | 'package';
+  source: 'project' | 'user' | 'package';
 }
 
 /**
@@ -334,7 +332,7 @@ export interface SchemaInfo {
  *
  * @param projectRoot - Optional project root directory for project-local schema resolution
  */
-export function listSchemasWithInfo(projectRoot?: string, loadedPlugins?: LoadedPlugin[]): SchemaInfo[] {
+export function listSchemasWithInfo(projectRoot?: string): SchemaInfo[] {
   const schemas: SchemaInfo[] = [];
   const seenNames = new Set<string>();
 
@@ -364,34 +362,7 @@ export function listSchemasWithInfo(projectRoot?: string, loadedPlugins?: Loaded
     }
   }
 
-  // Add plugin-provided schemas (if not overridden by project)
-  if (loadedPlugins) {
-    for (const plugin of loadedPlugins) {
-      if (plugin.manifest.schemas) {
-        for (const schemaName of plugin.manifest.schemas) {
-          if (!seenNames.has(schemaName)) {
-            const schemaPath = path.join(plugin.dir, 'schemas', schemaName, 'schema.yaml');
-            if (fs.existsSync(schemaPath)) {
-              try {
-                const schema = parseSchema(fs.readFileSync(schemaPath, 'utf-8'));
-                schemas.push({
-                  name: schemaName,
-                  description: schema.description || '',
-                  artifacts: schema.artifacts.map((a) => a.id),
-                  source: 'plugin',
-                });
-                seenNames.add(schemaName);
-              } catch {
-                // Skip invalid schemas
-              }
-            }
-          }
-        }
-      }
-    }
-  }
-
-  // Add user override schemas (if not overridden by project or plugin)
+  // Add user override schemas (if not overridden by project)
   const userDir = getUserSchemasDir();
   if (fs.existsSync(userDir)) {
     for (const entry of fs.readdirSync(userDir, { withFileTypes: true })) {

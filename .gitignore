@@ -160,13 +160,13 @@ opencode.json
 
 # Bob
 .bob/
-.actrc
-
-# OpenSpec gate results (ephemeral execution state)
-**/.gates/
 
 # Trae
 .trae/
 
 # Cursor
 .cursor/
+
+# Standalone binaries (scripts/binary/build.mjs); Bun can leave .bun-build temp files
+dist-bin/
+*.bun-build

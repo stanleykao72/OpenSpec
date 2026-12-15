@@ -10,11 +10,14 @@
  * src/utils/command-references.ts at the call site.
  */
 
-import type { WorkflowId } from './profiles.js';
+import { ALL_WORKFLOWS, type WorkflowId } from './profiles.js';
 
 export type OnboardingCommand = {
   workflow: WorkflowId;
+  /** The 1.x command spelling, which update.ts maps to each tool's skill form. */
   command: string;
+  /** The skill's name, shown before tools are picked. */
+  skill: string;
   description: string;
 };
 
@@ -32,10 +35,10 @@ export const DESCRIPTION_BUDGET = 17;
  * then implement.
  */
 const ONBOARDING_COMMANDS: readonly OnboardingCommand[] = [
-  { workflow: 'propose', command: '/opsx:propose', description: 'Start a change' },
-  { workflow: 'new', command: '/opsx:new', description: 'Scaffold a change' },
-  { workflow: 'continue', command: '/opsx:continue', description: 'Next artifact' },
-  { workflow: 'apply', command: '/opsx:apply', description: 'Implement tasks' },
+  { workflow: 'propose', command: '/opsx:propose', skill: 'openspec-propose', description: 'Start a change' },
+  { workflow: 'new', command: '/opsx:new', skill: 'openspec-new-change', description: 'Scaffold a change' },
+  { workflow: 'continue', command: '/opsx:continue', skill: 'openspec-continue-change', description: 'Next artifact' },
+  { workflow: 'apply', command: '/opsx:apply', skill: 'openspec-apply-change', description: 'Implement tasks' },
 ];
 
 /**
@@ -47,4 +50,34 @@ export function getOnboardingCommands(
 ): OnboardingCommand[] {
   const installed = new Set(workflows);
   return ONBOARDING_COMMANDS.filter((entry) => installed.has(entry.workflow));
+}
+
+/**
+ * Returns the note telling a user which workflows their profile left out, or
+ * null when every workflow is already installed.
+ *
+ * Setup output otherwise never names the workflows that exist but were not
+ * installed, so a user on the default profile has no way to learn that
+ * `/opsx:ff` and friends are one command away. The docs say it; nobody reads
+ * the docs before typing a command that isn't there.
+ */
+export function formatOptionalWorkflowsNote(
+  installedWorkflows: readonly string[]
+): string[] | null {
+  const installed = new Set(installedWorkflows);
+  const missing = ALL_WORKFLOWS.filter((workflow) => !installed.has(workflow));
+
+  if (missing.length === 0) {
+    return null;
+  }
+
+  const label = missing.length === 1 ? 'workflow is' : 'workflows are';
+  const pronoun = missing.length === 1 ? 'it' : 'them';
+  // `openspec config profile` offers to apply to this project before it
+  // exits, and prints the `openspec update` guidance itself when declined, so
+  // naming a second command here would be one step too many.
+  return [
+    `Note: ${missing.length} more ${label} available (${missing.join(', ')}).`,
+    `Add ${pronoun} with \`openspec config profile\`.`,
+  ];
 }

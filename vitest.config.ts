@@ -1,5 +1,13 @@
 import { defineConfig } from 'vitest/config';
 import os from 'node:os';
+import fs from 'node:fs';
+import path from 'node:path';
+
+// Every test runs with a throwaway home, so a test that forgets to isolate it
+// can never write to the developer's real one (~/.minimax/skills,
+// ~/.codex/prompts, the global config). Tests that need their own still set it.
+const testHome = fs.mkdtempSync(path.join(os.tmpdir(), 'openspec-test-home-'));
+process.env.OPENSPEC_TEST_HOME = testHome;
 
 function resolveMaxWorkers(): number | undefined {
   // Allow callers (CI/agents) to override without editing config.
@@ -20,14 +28,15 @@ function resolveMaxWorkers(): number | undefined {
   return Math.min(4, Math.max(1, cpuCount));
 }
 
+// Starting a process on Windows is slow enough that a test or hook which runs
+// the CLI or git a few times can pass 10s on a busy CI runner.
+const defaultTimeoutMs = process.platform === 'win32' ? 30_000 : 10_000;
+
 export default defineConfig({
   test: {
     globals: true,
     environment: 'node',
     globalSetup: './vitest.setup.ts',
-    // Isolate each test file from the developer's HOME, color forcing and
-    // shell-specific variables (see test/setup-env.ts).
-    setupFiles: ['./test/setup-env.ts'],
     // Opt the suite out of telemetry. Many tests spawn the real CLI, which runs
     // the preAction hook like any user invocation: it would persist an
     // anonymousId into the developer's *real* global config and POST a
@@ -37,10 +46,21 @@ export default defineConfig({
     env: {
       OPENSPEC_TELEMETRY: '0',
       DO_NOT_TRACK: '1',
+      HOME: testHome,
+      USERPROFILE: testHome,
+      XDG_CONFIG_HOME: path.join(testHome, '.config'),
+      XDG_DATA_HOME: path.join(testHome, '.local', 'share'),
+      XDG_STATE_HOME: path.join(testHome, '.local', 'state'),
+      CODEX_HOME: path.join(testHome, '.codex'),
+
+      // A scripted `openspec init` installs for the machine unless told
+      // otherwise. The suite's project tests say so here, once; the tests of
+      // that default clear it.
+      OPENSPEC_SKILLS_SCOPE: 'project',
+      GH_HOST: 'skills.example.invalid',
+      GIT_CONFIG_GLOBAL: path.join(testHome, 'release', 'gitconfig'),
     },
     // Tests rely on per-file process isolation (e.g., `process.cwd()` assumptions).
-    // test/setup-env.ts also requires forks: os.homedir() only honours the
-    // isolated $HOME in a child process, and the setup file throws otherwise.
     pool: 'forks',
     maxWorkers: resolveMaxWorkers(),
     include: ['test/**/*.test.ts'],
@@ -55,8 +75,8 @@ export default defineConfig({
         'test/**'
       ]
     },
-    testTimeout: 10000,
-    hookTimeout: 10000,
+    testTimeout: defaultTimeoutMs,
+    hookTimeout: defaultTimeoutMs,
     teardownTimeout: 3000
   }
 });

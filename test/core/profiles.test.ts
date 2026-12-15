@@ -4,20 +4,13 @@ import {
   CORE_WORKFLOWS,
   ALL_WORKFLOWS,
   getProfileWorkflows,
+  withRouter,
 } from '../../src/core/profiles.js';
 
 describe('profiles', () => {
   describe('CORE_WORKFLOWS', () => {
     it('should contain the default core workflows', () => {
-      expect(CORE_WORKFLOWS).toEqual(['propose', 'explore', 'apply', 'update', 'verify', 'sync', 'archive']);
-    });
-
-    it('should include update in the core profile (default install, not expanded-only)', () => {
-      expect(CORE_WORKFLOWS).toContain('update');
-    });
-
-    it('should include verify in the core profile (fork lifecycle workflow)', () => {
-      expect(CORE_WORKFLOWS).toContain('verify');
+      expect(CORE_WORKFLOWS).toEqual(['propose', 'explore', 'apply', 'update', 'sync', 'archive']);
     });
 
     it('should be a subset of ALL_WORKFLOWS', () => {
@@ -28,10 +21,6 @@ describe('profiles', () => {
   });
 
   describe('ALL_WORKFLOWS', () => {
-    it('should contain all 12 workflows', () => {
-      expect(ALL_WORKFLOWS).toHaveLength(12);
-    });
-
     it('should contain expected workflow IDs', () => {
       const expected = [
         'propose', 'explore', 'new', 'continue', 'apply', 'update',
@@ -92,6 +81,22 @@ describe('profiles', () => {
     it('should return empty array for custom profile with empty customWorkflows', () => {
       const result = getProfileWorkflows('custom', []);
       expect(result).toEqual([]);
+    });
+  });
+
+  describe('withRouter', () => {
+    it('adds the router to any profile that has a workflow', () => {
+      expect(withRouter(CORE_WORKFLOWS)).toEqual([...CORE_WORKFLOWS, 'router']);
+      expect(withRouter(['apply'])).toEqual(['apply', 'router']);
+    });
+
+    it('adds nothing to a profile with no workflows', () => {
+      expect(withRouter([])).toEqual([]);
+    });
+
+    it('keeps the router out of the workflows a profile can pick', () => {
+      expect(ALL_WORKFLOWS).not.toContain('router');
+      expect(CORE_WORKFLOWS).not.toContain('router');
     });
   });
 });

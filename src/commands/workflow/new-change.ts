@@ -7,7 +7,8 @@
  * this command.
  */
 
-import ora from 'ora';
+import chalk from 'chalk';
+import type { Ora } from 'ora';
 import path from 'path';
 import { createChange, validateChangeName } from '../../utils/change-utils.js';
 import { formatChangeLocation } from '../../core/planning-home.js';
@@ -21,8 +22,13 @@ import {
   type RootOutput,
   isStoreSelectedRoot,
 } from '../../core/root-selection.js';
-import { printJson, statusFromError, validateSchemaExists } from './shared.js';
-import { VALID_CHANGE_CLASSES, type ChangeClass } from '../../core/artifact-graph/types.js';
+import { readProjectConfig } from '../../core/project-config.js';
+import {
+  choosePresetForNewChange,
+  printJson,
+  statusFromError,
+  validateSchemaExists,
+} from './shared.js';
 
 // -----------------------------------------------------------------------------
 // Types
@@ -32,7 +38,7 @@ export interface NewChangeOptions {
   description?: string;
   goal?: string;
   schema?: string;
-  class?: string;
+  preset?: string;
   store?: string;
   storePath?: string;
   initiative?: string;
@@ -46,6 +52,7 @@ interface NewChangeOutput {
     path: string;
     metadataPath: string;
     schema: string;
+    preset?: string;
   };
   root: RootOutput;
 }
@@ -84,11 +91,45 @@ function printCreatedChangeHuman(
       : payload.change.path;
   console.log(`Created change '${payload.change.id}' at ${location}/`);
   console.log(`Schema: ${payload.change.schema}`);
+  if (payload.change.preset) {
+    console.log(`Preset: ${payload.change.preset}`);
+  }
   console.log(`Next: ${withStoreFlag(root, `openspec status --change ${payload.change.id}`)}`);
 }
 
+/**
+ * An implicit root is the fallback taken when no `openspec/` directory was
+ * found: creating a change there materializes OpenSpec in whatever directory
+ * the caller happened to be in, which is how an agent ends up adopting a
+ * project that never ran `openspec init` (#1645). The creation itself stays
+ * zero-config; this only makes it visible.
+ */
+function printImplicitRootNotice(root: ResolvedOpenSpecRoot): void {
+  if (root.source !== 'implicit') {
+    return;
+  }
+
+  const openspecDir = path.dirname(root.changesDir);
+  const relative = path.relative(process.cwd(), openspecDir);
+  const location = relative && !relative.startsWith('..') ? relative : openspecDir;
+
+  console.log();
+  console.log(
+    chalk.dim(`Note: no OpenSpec root was found here, so one was created at ${location}/.`)
+  );
+  console.log(
+    chalk.dim(
+      'Run `openspec init` to finish setting this project up, or delete that directory if you meant a different project.'
+    )
+  );
+}
+
 export async function newChangeCommand(name: string | undefined, options: NewChangeOptions): Promise<void> {
-  const spinner = options.json ? undefined : ora();
+  let spinner: Ora | undefined;
+  if (!options.json) {
+    const { default: ora } = await import('ora');
+    spinner = ora();
+  }
 
   try {
     if (!name) {
@@ -112,33 +153,33 @@ export async function newChangeCommand(name: string | undefined, options: NewCha
 
     const projectRoot = root.path;
 
+    const preset = choosePresetForNewChange(options, projectRoot);
+
     // Validate schema if provided
     if (options.schema) {
       validateSchemaExists(options.schema, projectRoot);
     }
 
-    // Validate class if provided
-    let changeClass: ChangeClass | undefined;
-    if (options.class) {
-      if (!VALID_CHANGE_CLASSES.includes(options.class as ChangeClass)) {
-        throw new Error(
-          `Invalid change class '${options.class}'. Must be one of: ${VALID_CHANGE_CLASSES.join(', ')}`
-        );
-      }
-      changeClass = options.class as ChangeClass;
-    }
-
-    const resolvedSchema = options.schema ?? root.defaultSchema;
+    // Resolve the schema once (preset, then --schema, then config, then the root default)
+    // and hand it to createChange, so the progress line names the schema the
+    // change gets and config warnings print only once. An empty --schema is
+    // absent, matching createChange's `if (options.schema)`.
+    const resolvedSchema =
+      preset?.schema.name ??
+      (options.schema || (readProjectConfig(projectRoot)?.schema ?? root.defaultSchema));
     if (spinner) {
-      const classDisplay = changeClass ? ` [${changeClass}]` : '';
-      spinner.start(`Creating change '${name}' with schema '${resolvedSchema}'${classDisplay}...`);
+      spinner.start(
+        preset
+          ? `Creating change '${name}' with preset '${preset.name}'...`
+          : `Creating change '${name}' with schema '${resolvedSchema}'...`
+      );
     }
 
     const result = await createChange(projectRoot, name, {
-      schema: options.schema,
+      schema: resolvedSchema,
+      ...(preset ? { preset } : {}),
       defaultSchema: root.defaultSchema,
       changesDir: root.changesDir,
-      changeClass,
       metadata: {
         ...(options.goal ? { goal: options.goal } : {}),
       },
@@ -157,6 +198,7 @@ export async function newChangeCommand(name: string | undefined, options: NewCha
         path: result.changeDir,
         metadataPath: path.join(result.changeDir, '.openspec.yaml'),
         schema: result.schema,
+        ...(preset ? { preset: preset.name } : {}),
       },
       root: toRootOutput(root),
     };
@@ -168,6 +210,7 @@ export async function newChangeCommand(name: string | undefined, options: NewCha
 
     spinner?.stop();
     printCreatedChangeHuman(payload, root);
+    printImplicitRootNotice(root);
   } catch (error) {
     spinner?.stop();
     if (options.json) {

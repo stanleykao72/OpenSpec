@@ -1,14 +1,44 @@
+import * as globalSkills from '../../src/core/global-skills.js';
+import * as skillInstaller from '../../src/core/skill-installer.js';
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { UpdateCommand, scanInstalledWorkflows } from '../../src/core/update.js';
 import { InitCommand } from '../../src/core/init.js';
+import { rememberProjectSkills } from '../../src/core/project-skills-scope.js';
 import { getConfiguredToolsForProfileSync } from '../../src/core/profile-sync-drift.js';
+import { ALL_WORKFLOWS } from '../../src/core/profiles.js';
 import { FileSystemUtils } from '../../src/utils/file-system.js';
 import { OPENSPEC_MARKERS } from '../../src/core/config.js';
 import type { GlobalConfig } from '../../src/core/global-config.js';
 import { generateCopilotSetupSteps, persistCopilotCloudOptIn } from '../../src/core/github-copilot/cloud-agent.js';
+import { getCommandContents } from '../../src/core/shared/index.js';
+import {
+  CommandAdapterRegistry,
+  generateCommands,
+} from '../../src/core/command-generation/index.js';
+import { releasedCodexPrompt } from '../helpers/released-codex-prompt.js';
 import path from 'path';
 import fs from 'fs/promises';
 import os from 'os';
+import { execFileSync } from 'node:child_process';
+import { isolatedGitEnv } from '../helpers/store-git.js';
+
+const { selectMock, confirmMock, searchableMultiSelectMock, interactiveState } = vi.hoisted(() => ({
+  selectMock: vi.fn(),
+  confirmMock: vi.fn(),
+  searchableMultiSelectMock: vi.fn(),
+  interactiveState: { value: false },
+}));
+
+vi.mock('@inquirer/prompts', () => ({ confirm: confirmMock, select: selectMock }));
+
+vi.mock('../../src/prompts/searchable-multi-select.js', () => ({
+  searchableMultiSelect: searchableMultiSelectMock,
+}));
+
+vi.mock('../../src/utils/interactive.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/utils/interactive.js')>();
+  return { ...actual, isInteractive: () => interactiveState.value };
+});
 
 // Shared mutable mock config state
 const mockState = {
@@ -39,9 +69,72 @@ function resetMockConfig() {
   mockState.config = { featureFlags: {}, profile: 'core', delivery: 'both' };
 }
 
+const RELEASED_SKILLS_DIR = path.join(__dirname, '..', 'fixtures', 'released-output', 'v1.16.0-claude-skills');
+
+/**
+ * A skill exactly as release 1.16.0 wrote it, in a tool's own skills folder:
+ * the state of a project from before 2.0, which update recognizes as its own.
+ */
+async function writeReleasedSkill(skillsDir: string, name: string): Promise<string> {
+  const target = path.join(skillsDir, name, 'SKILL.md');
+  await fs.mkdir(path.dirname(target), { recursive: true });
+  await fs.copyFile(path.join(RELEASED_SKILLS_DIR, name, 'SKILL.md'), target);
+  return target;
+}
+
+/**
+ * Writes the command file OpenSpec itself would generate for `workflow`.
+ * Fixtures that stand in a placeholder no longer exercise cleanup, because
+ * cleanup now only deletes files whose content matches generated output.
+ * A command's cross-references depend on which workflows were installed
+ * beside it, so a fixture with several commands passes that whole set.
+ */
+async function writeGeneratedCommand(
+  projectDir: string,
+  toolId: string,
+  workflow: string,
+  installed: readonly string[] = [workflow]
+): Promise<string> {
+  const adapter = CommandAdapterRegistry.get(toolId)!;
+  const commandPath = adapter.getFilePath(workflow);
+  const generated = generateCommands(getCommandContents(installed), adapter)
+    .find((command) => command.path === commandPath)!;
+  const full = path.join(projectDir, generated.path);
+  await fs.mkdir(path.dirname(full), { recursive: true });
+  await fs.writeFile(full, generated.fileContent);
+  return full;
+}
+
 async function markCodexTarget(skillsDir: string): Promise<void> {
   await fs.mkdir(skillsDir, { recursive: true });
   await fs.writeFile(path.join(skillsDir, '.openspec-target'), 'codex\n');
+}
+
+async function createLegacyCodexPrompt(): Promise<string> {
+  const prompt = path.join(process.env.CODEX_HOME!, 'prompts', 'opsx-explore.md');
+  await fs.mkdir(path.dirname(prompt), { recursive: true });
+  await fs.writeFile(prompt, releasedCodexPrompt('opsx-explore.md'));
+  return prompt;
+}
+
+function failSkillFetch(): void {
+  vi.spyOn(skillInstaller, 'installReleaseSkills').mockRejectedValue(new Error('EACCES: permission denied'));
+}
+
+function failCodexSkillWrites(): void {
+  failSkillFetch();
+  const originalWriteFile = FileSystemUtils.writeFile.bind(FileSystemUtils);
+  vi.spyOn(FileSystemUtils, 'writeFile').mockImplementation(async (filePath, content) => {
+    // Nothing in `.agents/skills` can be written: a skill, or (where the
+    // skills are already current and need no write) the list of tools.
+    if (
+      filePath.includes(`${path.sep}.agents${path.sep}`) &&
+      (filePath.endsWith('SKILL.md') || filePath.endsWith('.openspec-target'))
+    ) {
+      throw new Error('EACCES: permission denied');
+    }
+    return originalWriteFile(filePath, content);
+  });
 }
 
 describe('UpdateCommand', () => {
@@ -65,6 +158,10 @@ describe('UpdateCommand', () => {
 
     // Reset mock config to defaults
     resetMockConfig();
+    interactiveState.value = false;
+    selectMock.mockReset().mockResolvedValue('project');
+    confirmMock.mockReset();
+    searchableMultiSelectMock.mockReset();
 
     // Clear all mocks before each test
     vi.restoreAllMocks();
@@ -77,6 +174,114 @@ describe('UpdateCommand', () => {
 
     // Clean up test directory
     await fs.rm(testDir, { recursive: true, force: true });
+  });
+
+  it('does not ask again after an explicit project install', async () => {
+    delete process.env.OPENSPEC_SKILLS_SCOPE;
+    await new InitCommand({ scope: 'project', tools: 'claude' }).execute(testDir);
+    interactiveState.value = true;
+
+    await updateCommand.execute(testDir);
+
+    expect(selectMock).not.toHaveBeenCalled();
+    expect(confirmMock).not.toHaveBeenCalled();
+  });
+
+  it('remembers Keep across checkouts and still allows an explicit switch', async () => {
+    await new InitCommand({ tools: 'claude,cursor' }).execute(testDir);
+    interactiveState.value = true;
+    const install = vi.spyOn(globalSkills, 'installGlobalSkills').mockResolvedValue({
+      skills: ['openspec-propose'], removedSkills: [], unchanged: false, changes: [],
+    });
+    await updateCommand.execute(testDir);
+    expect(selectMock).toHaveBeenCalledWith(expect.objectContaining({
+      message: 'Where should OpenSpec keep this project’s skills?', default: 'project',
+    }));
+    const skill = path.join(testDir, '.agents/skills/openspec-propose/SKILL.md');
+    expect(await FileSystemUtils.fileExists(skill)).toBe(true);
+    expect(install).not.toHaveBeenCalled();
+    // The choice sits with the project's other settings, and the tool list stays a list of tools.
+    expect(await fs.readFile(path.join(testDir, 'openspec/config.yaml'), 'utf8')).toMatch(/^skillsScope: project$/m);
+    expect(await fs.readFile(path.join(testDir, '.agents/skills/.openspec-target'), 'utf8')).toBe('claude own-files\ncursor\n');
+    const checkout = path.join(testDir, 'second-checkout');
+    const env = { ...process.env, ...isolatedGitEnv(testDir) };
+    const git = (...args: string[]) => execFileSync('git', args, { cwd: testDir, env, stdio: 'pipe' });
+    git('init', '--quiet');
+    git('add', 'openspec', '.agents', '.claude');
+    git('commit', '-qm', 'Keep skills in the project');
+    git('clone', '--quiet', testDir, checkout);
+
+    selectMock.mockClear();
+    delete process.env.OPENSPEC_SKILLS_SCOPE;
+    // Refreshing an edited skill also rewrites the tool list if it needs repair.
+    await fs.appendFile(path.join(checkout, '.agents/skills/openspec-propose/SKILL.md'), 'edited');
+    await new UpdateCommand().execute(checkout);
+    await new UpdateCommand().execute(checkout);
+    expect(selectMock).not.toHaveBeenCalled();
+    expect(confirmMock).not.toHaveBeenCalled();
+    expect(install).not.toHaveBeenCalled();
+
+    await new InitCommand({ scope: 'global' }).execute(testDir);
+    expect(install).toHaveBeenCalledWith(expect.objectContaining({ toolIds: ['claude', 'cursor'] }));
+    expect(await FileSystemUtils.fileExists(skill)).toBe(false);
+  });
+
+  it('switches to global when the developer chooses it during update', async () => {
+    await new InitCommand({ tools: 'claude' }).execute(testDir);
+    interactiveState.value = true;
+    selectMock.mockResolvedValue('global');
+    const install = vi.spyOn(globalSkills, 'installGlobalSkills').mockResolvedValue({
+      skills: ['openspec-propose'], removedSkills: [], unchanged: false, changes: [],
+    });
+    await updateCommand.execute(testDir);
+    expect(install).toHaveBeenCalledWith(expect.objectContaining({ toolIds: ['claude'] }));
+    expect(await FileSystemUtils.directoryExists(path.join(testDir, '.agents', 'skills'))).toBe(false);
+  });
+
+  it.each(['decline', 'cancel', 'approve'])('checks global edits after choosing Switch to global (%s)', async answer => {
+    await new InitCommand({ tools: 'codex' }).execute(testDir);
+    // A project created before the team could save its scope preference.
+    await fs.writeFile(path.join(testDir, 'openspec/config.yaml'), 'schema: spec-driven\n');
+    const local = path.join(testDir, '.agents/skills/openspec-propose/SKILL.md');
+    vi.spyOn(os, 'homedir').mockReturnValue(process.env.HOME!);
+    const shared = path.join(os.homedir(), '.agents/skills/openspec-propose/SKILL.md');
+    await fs.mkdir(path.dirname(shared), { recursive: true });
+    await fs.writeFile(shared, 'my note');
+    const install = vi.spyOn(skillInstaller, 'installReleaseSkills').mockResolvedValue(new Map());
+    interactiveState.value = true;
+    selectMock.mockResolvedValue('global');
+    if (answer === 'cancel') confirmMock.mockRejectedValueOnce(Object.assign(new Error(), { name: 'ExitPromptError' }));
+    else confirmMock.mockResolvedValueOnce(answer === 'approve');
+    if (answer === 'approve') {
+      await updateCommand.execute(testDir);
+      expect(install).toHaveBeenCalledWith(
+        expect.objectContaining({ scope: 'global' }), expect.arrayContaining(['openspec-propose']), expect.any(String)
+      );
+      expect(await FileSystemUtils.fileExists(local)).toBe(false);
+    } else {
+      await expect(updateCommand.execute(testDir)).rejects.toThrow('Global skills were left unchanged');
+      expect(install).not.toHaveBeenCalled();
+      expect(await FileSystemUtils.fileExists(local)).toBe(true);
+      expect(await fs.readFile(shared, 'utf8')).toBe('my note');
+    }
+    expect(confirmMock).toHaveBeenCalledWith(expect.objectContaining({ default: false }));
+  });
+
+  it('lets a teammate skip local skills or choose tools after pulling the removals', async () => {
+    delete process.env.OPENSPEC_SKILLS_SCOPE;
+    interactiveState.value = true;
+    const install = vi.spyOn(globalSkills, 'installGlobalSkills').mockResolvedValue({
+      skills: ['openspec-propose'], removedSkills: [], unchanged: false, changes: [],
+    });
+    confirmMock.mockResolvedValueOnce(false);
+    await updateCommand.execute(testDir);
+    expect(install).not.toHaveBeenCalled();
+    expect(searchableMultiSelectMock).not.toHaveBeenCalled();
+    confirmMock.mockResolvedValueOnce(true);
+    searchableMultiSelectMock.mockResolvedValue(['aider-desk']);
+    await updateCommand.execute(testDir);
+    expect(install).toHaveBeenCalledWith(expect.objectContaining({ toolIds: ['aider-desk'] }));
+    expect(await FileSystemUtils.directoryExists(path.join(testDir, '.agents'))).toBe(false);
   });
 
   describe('basic validation', () => {
@@ -113,6 +318,8 @@ describe('UpdateCommand', () => {
       await initCommand.execute(testDir);
       await fs.rm(path.join(testDir, '.github', 'skills'), { recursive: true, force: true });
       await fs.rm(path.join(testDir, '.github', 'prompts'), { recursive: true, force: true });
+      // Copilot's skills are the shared copy: removing it unconfigures Copilot.
+      await fs.rm(path.join(testDir, '.agents'), { recursive: true, force: true });
 
       await updateCommand.execute(testDir);
 
@@ -124,41 +331,66 @@ describe('UpdateCommand', () => {
   });
 
   describe('skill updates', () => {
+
+    it('drops a tool whose own folder the user deleted, instead of putting it back', async () => {
+      // Kiro's links live in .kiro; Cursor has no folder of its own, so it stays.
+      await new InitCommand({ tools: 'claude,kiro,cursor', force: true }).execute(testDir);
+      await fs.rm(path.join(testDir, '.kiro'), { recursive: true, force: true });
+
+      await updateCommand.execute(testDir);
+
+      expect(await FileSystemUtils.directoryExists(path.join(testDir, '.kiro'))).toBe(false);
+      expect(getConfiguredToolsForProfileSync(testDir)).toEqual(['claude', 'cursor']);
+    });
+
+    it('refreshes the files the agent reads after a profile change', async () => {
+      // On Windows without link rights, each link is a plain copy of the
+      // shared skill. A profile change rewrites the shared text; the copies
+      // are still OpenSpec's, not "your own changes".
+      await new InitCommand({ tools: 'claude', force: true }).execute(testDir);
+      const skillsDir = path.join(testDir, '.claude', 'skills');
+      for (const name of await fs.readdir(skillsDir)) {
+        await fs.rm(path.join(skillsDir, name), { recursive: true });
+        await fs.cp(path.join(testDir, '.agents', 'skills', name), path.join(skillsDir, name), { recursive: true });
+      }
+      setMockConfig({
+        featureFlags: {}, profile: 'custom', delivery: 'both',
+        workflows: ['propose', 'explore', 'apply', 'update', 'sync', 'archive', 'new', 'verify'],
+      });
+      const consoleSpy = vi.spyOn(console, 'log');
+
+      await updateCommand.execute(testDir);
+
+      expect(consoleSpy.mock.calls.flat().map(String).some((entry) => entry.includes('Kept'))).toBe(false);
+      for (const name of await fs.readdir(skillsDir)) {
+        expect(await fs.readFile(path.join(skillsDir, name, 'SKILL.md'), 'utf-8'), name).toBe(
+          await fs.readFile(path.join(testDir, '.agents', 'skills', name, 'SKILL.md'), 'utf-8')
+        );
+      }
+    });
+
     it('should update skill files for configured Claude tool', async () => {
-      // Set up a configured Claude tool by creating skill directories
+      // A Claude install from before 2.0: its own copy of the skill.
       const skillsDir = path.join(testDir, '.claude', 'skills');
       const exploreSkillDir = path.join(skillsDir, 'openspec-explore');
-      await fs.mkdir(exploreSkillDir, { recursive: true });
-
-      // Create an existing skill file
-      const oldSkillContent = `---
-name: openspec-explore (old)
-description: Old description
-license: MIT
-compatibility: Requires openspec CLI.
-metadata:
-  author: openspec
-  version: "0.9"
----
-
-Old instructions content
-`;
-      await fs.writeFile(
-        path.join(exploreSkillDir, 'SKILL.md'),
-        oldSkillContent
-      );
+      const oldSkill = await writeReleasedSkill(skillsDir, 'openspec-explore');
+      const oldContent = await fs.readFile(oldSkill, 'utf-8');
 
       const consoleSpy = vi.spyOn(console, 'log');
 
       await updateCommand.execute(testDir);
 
-      // Check skill file was updated
+      // The old copy is now a link to the one shared copy, which is current.
+      expect((await fs.lstat(exploreSkillDir)).isSymbolicLink()).toBe(process.platform !== 'win32');
       const updatedSkill = await fs.readFile(
         path.join(exploreSkillDir, 'SKILL.md'),
         'utf-8'
       );
+      expect(updatedSkill).toBe(
+        await fs.readFile(path.join(testDir, '.agents', 'skills', 'openspec-explore', 'SKILL.md'), 'utf-8')
+      );
+      expect(updatedSkill).not.toBe(oldContent);
       expect(updatedSkill).toContain('name: openspec-explore');
-      expect(updatedSkill).not.toContain('Old instructions content');
       expect(updatedSkill).toContain('license: MIT');
 
       // Check console output
@@ -169,8 +401,46 @@ Old instructions content
       consoleSpy.mockRestore();
     });
 
+    it('should preserve custom skills in a tool folder and the shared folder when the profile changes', async () => {
+      const customFiles = [
+        path.join(testDir, '.dsh', 'skills', 'my-custom-skill', 'SKILL.md'),
+        path.join(testDir, '.dsh', 'skills', 'openspec-user-notes', 'SKILL.md'),
+        path.join(testDir, '.agents', 'skills', 'shared-custom-skill', 'SKILL.md'),
+      ];
+      for (const file of customFiles) {
+        await fs.mkdir(path.dirname(file), { recursive: true });
+        await fs.writeFile(file, 'custom skill instructions');
+      }
+
+      await new InitCommand({ tools: 'dsh', force: true }).execute(testDir);
+      const skillsDir = path.join(testDir, '.dsh', 'skills');
+      expect(await FileSystemUtils.fileExists(
+        path.join(testDir, '.agents', 'skills', 'openspec-apply-change', 'SKILL.md')
+      )).toBe(true);
+
+      setMockConfig({ featureFlags: {}, profile: 'custom', workflows: ['explore'], delivery: 'both' });
+
+      const consoleSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+      await updateCommand.execute(testDir);
+
+      // The user's skills stay in .dsh; OpenSpec's are the shared copy.
+      const expectedSkills = ['my-custom-skill', 'openspec-user-notes'];
+      const expectedShared = ['shared-custom-skill', '.openspec-target', 'openspec', 'openspec-explore'];
+      expect((await fs.readdir(skillsDir)).sort()).toEqual(expectedSkills.sort());
+      expect(await FileSystemUtils.directoryExists(path.join(testDir, '.dsh', 'commands'))).toBe(false);
+      expect((await fs.readdir(path.join(testDir, '.agents', 'skills'))).sort()).toEqual(expectedShared.sort());
+
+      consoleSpy.mockClear();
+      await updateCommand.execute(testDir);
+      expect(consoleSpy.mock.calls.flat().map(String).join('\n')).not.toContain('Updating 1 tool(s)');
+      expect((await fs.readdir(skillsDir)).sort()).toEqual(expectedSkills.sort());
+      for (const file of customFiles) {
+        expect(await fs.readFile(file, 'utf-8')).toBe('custom skill instructions');
+      }
+    });
+
     it('should update MiniMax Code skills without touching unrelated global skills', async () => {
-      const skillsDir = path.join(testDir, 'home', '.minimax', 'skills');
+      const skillsDir = path.join(testDir, '.minimax', 'skills');
       const exploreSkill = path.join(skillsDir, 'openspec-explore', 'SKILL.md');
       const customSkill = path.join(skillsDir, 'my-custom-skill', 'SKILL.md');
       await fs.mkdir(path.dirname(exploreSkill), { recursive: true });
@@ -182,13 +452,13 @@ Old instructions content
 
       expect(await fs.readFile(exploreSkill, 'utf-8')).toContain('name: openspec-explore');
       expect(await fs.readFile(customSkill, 'utf-8')).toBe('custom content');
-      expect(await FileSystemUtils.directoryExists(path.join(testDir, '.minimax'))).toBe(false);
+      expect(await FileSystemUtils.directoryExists(path.join(testDir, 'home', '.minimax'))).toBe(false);
       expect(await FileSystemUtils.directoryExists(path.join(testDir, '.mavis'))).toBe(false);
     });
 
     it('should not update MiniMax skills through a linked directory outside the global skills root', async () => {
       const outsideDir = await fs.mkdtemp(path.join(os.tmpdir(), 'openspec-minimax-outside-'));
-      const skillsRoot = path.join(testDir, 'home', '.minimax', 'skills');
+      const skillsRoot = path.join(testDir, '.minimax', 'skills');
       const linkedSkillDir = path.join(skillsRoot, 'openspec-explore');
       const skillFile = path.join(outsideDir, 'SKILL.md');
       const oldSkillContent = `---
@@ -210,9 +480,9 @@ Outside content
           process.platform === 'win32' ? 'junction' : 'dir'
         );
 
-        await expect(updateCommand.execute(testDir)).rejects.toThrow(
-          'OpenSpec update failed for: MiniMax Code'
-        );
+        // A link the user made is theirs: kept, and nothing is written through it.
+
+        await updateCommand.execute(testDir);
 
         expect(await fs.readFile(skillFile, 'utf-8')).toBe(oldSkillContent);
       } finally {
@@ -228,7 +498,7 @@ Outside content
         delivery: 'skills',
       });
       const outsideDir = await fs.mkdtemp(path.join(os.tmpdir(), 'openspec-minimax-outside-'));
-      const skillsRoot = path.join(testDir, 'home', '.minimax', 'skills');
+      const skillsRoot = path.join(testDir, '.minimax', 'skills');
       const linkedSkillDir = path.join(skillsRoot, 'openspec-explore');
       const skillFile = path.join(outsideDir, 'SKILL.md');
       const oldSkillContent = `---
@@ -250,9 +520,9 @@ Outside content
           process.platform === 'win32' ? 'junction' : 'dir'
         );
 
-        await expect(updateCommand.execute(testDir)).rejects.toThrow(
-          'OpenSpec update failed for: MiniMax Code'
-        );
+        // A link the user made is theirs: kept, and nothing is written through it.
+
+        await updateCommand.execute(testDir);
 
         expect(await fs.readFile(skillFile, 'utf-8')).toBe(oldSkillContent);
       } finally {
@@ -295,44 +565,6 @@ Outside content
         expect(await fs.readdir(path.join(outsideDir, 'skills'))).toEqual([
           'openspec-explore',
         ]);
-      } finally {
-        await fs.rm(outsideDir, { recursive: true, force: true });
-      }
-    });
-
-    it('should not delete generated artifacts through a linked tool directory outside the project', async () => {
-      setMockConfig({ featureFlags: {}, profile: 'core', delivery: 'commands' });
-      const outsideDir = await fs.mkdtemp(path.join(os.tmpdir(), 'openspec-update-outside-'));
-      const skillFile = path.join(
-        outsideDir,
-        'skills',
-        'openspec-explore',
-        'SKILL.md'
-      );
-      await fs.mkdir(path.dirname(skillFile), { recursive: true });
-      await fs.writeFile(
-        skillFile,
-        `---
-name: openspec-explore
-metadata:
-  author: openspec
-  version: "0.9"
----
-`
-      );
-
-      try {
-        await fs.symlink(
-          outsideDir,
-          path.join(testDir, '.claude'),
-          process.platform === 'win32' ? 'junction' : 'dir'
-        );
-
-        await expect(updateCommand.execute(testDir)).rejects.toThrow(
-          'OpenSpec update failed for: Claude Code'
-        );
-
-        await expect(fs.stat(skillFile)).resolves.toBeDefined();
       } finally {
         await fs.rm(outsideDir, { recursive: true, force: true });
       }
@@ -382,11 +614,7 @@ metadata:
     it('should migrate OpenSpec skills from legacy .kimi to .kimi-code, preserving user files', async () => {
       // Managed skill in the legacy Kimi CLI location
       const legacySkillDir = path.join(testDir, '.kimi', 'skills', 'openspec-explore');
-      await fs.mkdir(legacySkillDir, { recursive: true });
-      await fs.writeFile(
-        path.join(legacySkillDir, 'SKILL.md'),
-        `---\nname: openspec-explore\nmetadata:\n  author: openspec\n  version: "0.9"\n---\n\nOld instructions content\n`
-      );
+      await writeReleasedSkill(path.dirname(legacySkillDir), 'openspec-explore');
 
       // User-owned files in the legacy location that must be preserved
       const userSkillDir = path.join(testDir, '.kimi', 'skills', 'my-custom-skill');
@@ -398,19 +626,21 @@ metadata:
 
       await updateCommand.execute(testDir);
 
-      // Managed skill migrated to .kimi-code and refreshed by the update
-      const migratedSkill = await fs.readFile(
-        path.join(testDir, '.kimi-code', 'skills', 'openspec-explore', 'SKILL.md'),
+      // The managed skill moved to .kimi-code, where the one shared copy Kimi
+      // Code reads then replaced it: it was untouched release output.
+      await expect(
+        fs.access(path.join(testDir, '.kimi-code', 'skills', 'openspec-explore'))
+      ).rejects.toThrow();
+      const sharedSkill = await fs.readFile(
+        path.join(testDir, '.agents', 'skills', 'openspec-explore', 'SKILL.md'),
         'utf-8'
       );
-      expect(migratedSkill).toContain('name: openspec-explore');
-      expect(migratedSkill).not.toContain('Old instructions content');
-      // Kimi Code has no command adapter, so the refreshed skill must use
-      // its documented /skill:<name> invocations, never /opsx:* commands
-      // that were not generated
-      expect(migratedSkill).not.toContain('/opsx:');
-      expect(migratedSkill).not.toContain('/opsx-');
-      expect(migratedSkill).toContain('/skill:openspec-');
+      expect(sharedSkill).toContain('name: openspec-explore');
+      // Kimi Code has no command adapter: the shared copy names skills, never
+      // /opsx:* commands that were not generated.
+      expect(sharedSkill).not.toContain('/opsx:');
+      expect(sharedSkill).not.toContain('/opsx-');
+      expect(sharedSkill).toContain('capture the discussion as a change');
 
       // Legacy managed skill is gone; user files stay where they were
       await expect(fs.access(legacySkillDir)).rejects.toThrow();
@@ -434,7 +664,7 @@ metadata:
       await updateCommand.execute(testDir);
 
       await expect(fs.access(path.join(testDir, '.kimi'))).rejects.toThrow();
-      const migratedSkill = path.join(testDir, '.kimi-code', 'skills', 'openspec-explore', 'SKILL.md');
+      const migratedSkill = path.join(testDir, '.agents', 'skills', 'openspec-explore', 'SKILL.md');
       await expect(fs.access(migratedSkill)).resolves.toBeUndefined();
     });
 
@@ -458,7 +688,7 @@ metadata:
         'openspec-propose',
         'SKILL.md'
       );
-      expect(await fs.readFile(currentSkill, 'utf-8')).toContain('$openspec-apply-change');
+      expect(await fs.readFile(currentSkill, 'utf-8')).toContain('ask me to apply it');
       await expect(
         fs.access(path.join(testDir, '.codex', 'skills', 'openspec-propose', 'SKILL.md'))
       ).rejects.toThrow();
@@ -501,7 +731,7 @@ metadata:
       expect(await fs.readFile(
         path.join(canonicalSkills, 'openspec-propose', 'SKILL.md'),
         'utf-8'
-      )).toContain('$openspec-apply-change');
+      )).toContain('ask me to apply it');
     });
 
     it('should preserve and report a divergent legacy Codex skill', async () => {
@@ -535,9 +765,19 @@ metadata:
     });
 
     it('should not restore legacy Codex workflows excluded by the active profile', async () => {
-      await new InitCommand({ tools: 'codex', force: true }).execute(testDir);
-      await fs.rename(path.join(testDir, '.agents'), path.join(testDir, '.codex'));
-      await fs.rm(path.join(testDir, '.codex', 'skills', '.openspec-target'));
+      // (An edited copy of an excluded workflow is kept: see the sweep tests.)
+      // A pre-2.0 Codex project: the core skills exactly as a release wrote
+      // them, in Codex's former folder.
+      for (const name of [
+        'openspec-propose',
+        'openspec-explore',
+        'openspec-apply-change',
+        'openspec-update-change',
+        'openspec-sync-specs',
+        'openspec-archive-change',
+      ]) {
+        await writeReleasedSkill(path.join(testDir, '.codex', 'skills'), name);
+      }
       setMockConfig({
         featureFlags: {},
         profile: 'custom',
@@ -557,11 +797,13 @@ metadata:
           path.join(testDir, '.agents', 'skills', 'openspec-apply-change', 'SKILL.md')
         )
       ).toBe(false);
+      // The old copy is untouched OpenSpec output of a workflow the profile
+      // excludes: nothing will ever replace it, so it is removed, not restored.
       expect(
         await FileSystemUtils.fileExists(
           path.join(testDir, '.codex', 'skills', 'openspec-apply-change', 'SKILL.md')
         )
-      ).toBe(true);
+      ).toBe(false);
 
       const consoleSpy = vi.spyOn(console, 'log');
       await updateCommand.execute(testDir);
@@ -570,77 +812,79 @@ metadata:
       ).toBe(true);
     });
 
-    it('should keep Codex as the sole writer of its marked shared skill tree', async () => {
-      await new InitCommand({ tools: 'codex,agents', force: true }).execute(testDir);
-      const consoleSpy = vi.spyOn(console, 'log');
+    it('refreshes the skills `npx skills add` put in the project, like any other install', async () => {
+      await new InitCommand({ tools: 'agents', force: true }).execute(testDir);
+      const skillsDir = path.join(testDir, '.agents', 'skills');
+      // `npx skills add Fission-AI/OpenSpec` leaves no list file, only its lock.
+      await fs.rm(path.join(skillsDir, '.openspec-target'));
+      await fs.writeFile(path.join(testDir, 'skills-lock.json'), JSON.stringify({
+        version: 1,
+        skills: { 'openspec-propose': { source: 'Fission-AI/OpenSpec', sourceType: 'github' } },
+      }));
+      const skillFile = path.join(skillsDir, 'openspec-propose', 'SKILL.md');
+      await fs.writeFile(skillFile, 'stale package skill');
 
-      await new UpdateCommand({ force: true }).execute(testDir);
+      await new UpdateCommand().execute(testDir);
 
-      const proposeSkill = await fs.readFile(
-        path.join(testDir, '.agents', 'skills', 'openspec-propose', 'SKILL.md'),
-        'utf-8'
-      );
-      expect(proposeSkill).toContain('$openspec-apply-change');
-      expect(proposeSkill).toContain('/openspec-apply-change');
-      expect(
-        consoleSpy.mock.calls.flat().map(String).some((entry) =>
-          entry.includes('Force updating 1 tool(s): codex')
-        )
-      ).toBe(true);
+      const updated = await fs.readFile(skillFile, 'utf-8');
+      expect(updated).toContain('name: openspec-propose');
+      expect(updated).not.toContain('stale package skill');
     });
 
-    it('should refresh Antigravity workflows without rewriting Codex-owned shared skills', async () => {
+    it('should refresh Antigravity workflows beside Codex in the one shared skills folder', async () => {
       await new InitCommand({ tools: 'antigravity,codex', force: true }).execute(testDir);
 
       await new UpdateCommand({ force: true }).execute(testDir);
 
+      // Antigravity gets no workflows any more, so it has no files of its own.
       const skillsDir = path.join(testDir, '.agents', 'skills');
-      expect(await fs.readFile(path.join(skillsDir, '.openspec-target'), 'utf-8')).toBe('codex\n');
+      expect(await fs.readFile(path.join(skillsDir, '.openspec-target'), 'utf-8')).toBe('antigravity\ncodex\n');
       const proposeSkill = await fs.readFile(
         path.join(skillsDir, 'openspec-propose', 'SKILL.md'),
         'utf-8'
       );
-      expect(proposeSkill).toContain('$openspec-apply-change');
-      expect(proposeSkill).toContain('/openspec-apply-change');
-      await expect(
-        fs.access(path.join(testDir, '.agents', 'workflows', 'opsx-propose.md'))
-      ).resolves.toBeUndefined();
+      expect(proposeSkill).toContain('ask me to apply it');
+      expect(proposeSkill).not.toMatch(/\$openspec-|\/openspec-/);
+      expect(await FileSystemUtils.directoryExists(path.join(testDir, '.agents', 'workflows'))).toBe(false);
       expect(getConfiguredToolsForProfileSync(testDir)).toEqual([
         'antigravity',
         'codex',
       ]);
     });
 
-    it('should upgrade legacy Antigravity workflows beside Codex-owned shared skills', async () => {
+    it('should upgrade legacy Antigravity workflows beside Codex in the shared skills folder', async () => {
       await new InitCommand({ tools: 'antigravity', force: true }).execute(testDir);
+      // A workflow 1.x generated, in the legacy .agent folder.
+      const generated = await writeGeneratedCommand(testDir, 'antigravity', 'propose');
       const legacyWorkflow = path.join(testDir, '.agent', 'workflows', 'opsx-propose.md');
       await fs.mkdir(path.dirname(legacyWorkflow), { recursive: true });
-      await fs.copyFile(
-        path.join(testDir, '.agents', 'workflows', 'opsx-propose.md'),
-        legacyWorkflow
-      );
+      await fs.rename(generated, legacyWorkflow);
+      await fs.rm(path.join(testDir, '.agents', 'workflows'), { recursive: true });
       await fs.cp(
         path.join(testDir, '.agents', 'skills'),
         path.join(testDir, '.agent', 'skills'),
         { recursive: true }
       );
-      await fs.rm(path.join(testDir, '.agents', 'workflows'), { recursive: true });
       await new InitCommand({ tools: 'codex', force: true }).execute(testDir);
 
       await new UpdateCommand().execute(testDir);
 
       const skillsDir = path.join(testDir, '.agents', 'skills');
-      expect(await fs.readFile(path.join(skillsDir, '.openspec-target'), 'utf-8')).toBe('codex\n');
+      expect(await fs.readFile(path.join(skillsDir, '.openspec-target'), 'utf-8')).toBe('antigravity\ncodex\n');
       expect(
         await fs.readFile(path.join(skillsDir, 'openspec-propose', 'SKILL.md'), 'utf-8')
-      ).toContain('$openspec-apply-change');
+      ).toContain('ask me to apply it');
+      // No workflow is generated in the current folder, and the legacy skills
+      // moved over.
       await expect(
         fs.access(path.join(testDir, '.agents', 'workflows', 'opsx-propose.md'))
-      ).resolves.toBeUndefined();
-      await expect(fs.access(legacyWorkflow)).rejects.toThrow();
+      ).rejects.toThrow();
+      expect(await FileSystemUtils.fileExists(
+        path.join(testDir, '.agent', 'skills', 'openspec-propose', 'SKILL.md')
+      )).toBe(false);
     });
 
-    it('should keep an explicit agents target despite preserved legacy Codex skills', async () => {
+    it('should keep both the agents target and Codex, and the user edit in .codex', async () => {
       await new InitCommand({ tools: 'codex', force: true }).execute(testDir);
       await fs.rename(path.join(testDir, '.agents'), path.join(testDir, '.codex'));
       await fs.rm(path.join(testDir, '.codex', 'skills', '.openspec-target'));
@@ -653,10 +897,10 @@ metadata:
       await updateCommand.execute(testDir);
 
       const skillsDir = path.join(testDir, '.agents', 'skills');
-      expect(await fs.readFile(path.join(skillsDir, '.openspec-target'), 'utf-8')).toBe('agents\n');
+      expect(await fs.readFile(path.join(skillsDir, '.openspec-target'), 'utf-8')).toBe('agents\ncodex\n');
       expect(
         await fs.readFile(path.join(skillsDir, 'openspec-propose', 'SKILL.md'), 'utf-8')
-      ).toContain('/openspec-apply-change');
+      ).toContain('ask me to apply it');
       expect(
         await fs.readFile(
           path.join(testDir, '.codex', 'skills', 'openspec-propose', 'SKILL.md'),
@@ -665,90 +909,34 @@ metadata:
       ).toContain('User edit');
     });
 
-    it('does not let a legacy Codex global prompt hijack an established agents target', async () => {
-      // Regression for the hijack this PR fixes: the guard must actually be
-      // invoked by the update flow, not merely be correct in isolation.
+    it('sets Codex up beside the agents target from a global prompt under --force, keeping one neutral copy', async () => {
+      // There is no owner to take over any more: a forced update sets Codex up
+      // from its leftover global prompt, as before, beside the agents target.
+      // Both read the one shared copy, which names skills plainly.
       setMockConfig({ featureFlags: {}, profile: 'core', delivery: 'skills' });
-      // The vendor-neutral `agents` target owns `.agents` (marker + generic skills).
       await new InitCommand({ tools: 'agents', force: true }).execute(testDir);
-      // A leftover global Codex install, detected only from `~/.codex/prompts`.
       const promptDir = path.join(process.env.CODEX_HOME!, 'prompts');
       const globalPrompt = path.join(promptDir, 'opsx-explore.md');
       await fs.mkdir(promptDir, { recursive: true });
-      await fs.writeFile(globalPrompt, 'legacy explore prompt');
-
-      // The skip message is emitted via an ora spinner, which writes to the
-      // process streams rather than through console.log. Restore the spies in a
-      // finally so a throw can never swallow stdout for the rest of the suite.
-      let streamOutput = '';
-      const capture = (chunk: unknown) => {
-        streamOutput += String(chunk);
-        return true;
-      };
-      const stdoutSpy = vi.spyOn(process.stdout, 'write').mockImplementation(capture as never);
-      const stderrSpy = vi.spyOn(process.stderr, 'write').mockImplementation(capture as never);
-      try {
-        await new UpdateCommand({ force: true }).execute(testDir);
-      } finally {
-        stdoutSpy.mockRestore();
-        stderrSpy.mockRestore();
-      }
-
-      const skillsDir = path.join(testDir, '.agents', 'skills');
-      // Ownership marker is not flipped to codex...
-      expect(await fs.readFile(path.join(skillsDir, '.openspec-target'), 'utf-8')).toBe('agents\n');
-      // ...and the tree keeps generic `/openspec-` syntax, never Codex `$openspec-`.
-      const propose = await fs.readFile(
-        path.join(skillsDir, 'openspec-propose', 'SKILL.md'),
-        'utf-8'
-      );
-      expect(propose).not.toContain('$openspec-');
-      expect(propose).toContain('/openspec-');
-      // Generation AND configuration are skipped: Codex is never recorded as a
-      // configured tool, so a stray global prompt cannot flip ownership later.
-      const configured = getConfiguredToolsForProfileSync(testDir);
-      expect(configured).toContain('agents');
-      expect(configured).not.toContain('codex');
-      // The skip names the established owner so the user understands why.
-      expect(streamOutput).toMatch(/Skipped Codex/);
-      expect(streamOutput).toMatch(/managed by another tool \(Shared \.agents skills\)/);
-      // The legacy signal must survive: because Codex was skipped, no
-      // replacement skill exists, so the deferred global-prompt cleanup must
-      // preserve `~/.codex/prompts` untouched (byte-for-byte) rather than
-      // delete it — otherwise the skip could never re-offer Codex later.
-      expect(await FileSystemUtils.fileExists(globalPrompt)).toBe(true);
-      expect(await fs.readFile(globalPrompt, 'utf-8')).toBe('legacy explore prompt');
-    });
-
-    it('lets a first-time legacy Codex upgrade claim an unowned agents root', async () => {
-      // Inverse of the hijack guard: with no `.agents` tree yet, nothing is
-      // owned, so the real update path must still generate Codex skills and
-      // stamp the `codex` marker — proving the guard is not over-broad.
-      setMockConfig({ featureFlags: {}, profile: 'core', delivery: 'skills' });
-      const promptDir = path.join(process.env.CODEX_HOME!, 'prompts');
-      await fs.mkdir(promptDir, { recursive: true });
-      await fs.writeFile(path.join(promptDir, 'opsx-explore.md'), 'legacy explore prompt');
+      await fs.writeFile(globalPrompt, releasedCodexPrompt('opsx-explore.md'));
 
       await new UpdateCommand({ force: true }).execute(testDir);
 
       const skillsDir = path.join(testDir, '.agents', 'skills');
-      // The codex marker is written (writeSharedSkillTarget on the non-owned path).
-      expect(await fs.readFile(path.join(skillsDir, '.openspec-target'), 'utf-8')).toBe('codex\n');
-      // A single opsx-explore prompt infers only the `explore` workflow, and the
-      // generated skill carries Codex `$openspec-` syntax.
-      const explore = await fs.readFile(
-        path.join(skillsDir, 'openspec-explore', 'SKILL.md'),
-        'utf-8'
-      );
-      expect(explore).toContain('$openspec-');
-      // Codex is now recorded as configured (mirrors the negative check above).
-      expect(getConfiguredToolsForProfileSync(testDir)).toContain('codex');
+      expect(await fs.readFile(path.join(skillsDir, '.openspec-target'), 'utf-8')).toBe('agents\ncodex\n');
+      const propose = await fs.readFile(path.join(skillsDir, 'openspec-propose', 'SKILL.md'), 'utf-8');
+      expect(propose).not.toMatch(/\$openspec-|\/openspec-/);
+      expect(propose).toContain('name: openspec-');
+      const configured = getConfiguredToolsForProfileSync(testDir);
+      expect(configured).toEqual(expect.arrayContaining(['agents', 'codex']));
+      // Its replacement skill exists, so the forced update retires the prompt.
+      expect(await FileSystemUtils.fileExists(globalPrompt)).toBe(false);
     });
 
-    it('preserves a skipped tool\'s repo-local legacy prompts instead of deleting them', async () => {
-      // When the guard skips Codex (agents owns `.agents`), no replacement skill
-      // is written — so Codex's repo-local `.codex/prompts` must NOT be cleaned
-      // up. Deleting them would strip the legacy signal with nothing in its place.
+    it('sets Codex up from repo-local legacy prompts beside the agents target, then cleans them up', async () => {
+      // Nothing is skipped any more: Codex joins the agents target in the one
+      // shared folder, so its repo-local legacy prompt has its replacement and
+      // a forced update removes it.
       setMockConfig({ featureFlags: {}, profile: 'core', delivery: 'skills' });
       await new InitCommand({ tools: 'agents', force: true }).execute(testDir);
       const legacyPrompts = path.join(testDir, '.codex', 'prompts');
@@ -757,30 +945,10 @@ metadata:
 
       await new UpdateCommand({ force: true }).execute(testDir);
 
-      // agents tree preserved, and the repo-local legacy prompt survives
-      // byte-for-byte — asserting content, not mere existence, distinguishes
-      // "left untouched" from "deleted then rewritten".
       expect(
         await fs.readFile(path.join(testDir, '.agents', 'skills', '.openspec-target'), 'utf-8')
-      ).toBe('agents\n');
-      const preservedPrompt = path.join(legacyPrompts, 'openspec-explore.md');
-      expect(await FileSystemUtils.fileExists(preservedPrompt)).toBe(true);
-      expect(await fs.readFile(preservedPrompt, 'utf-8')).toBe('legacy repo-local prompt');
-    });
-
-    it('should let an explicit Codex init take ownership of an agents tree', async () => {
-      await new InitCommand({ tools: 'agents', force: true }).execute(testDir);
-
-      await new InitCommand({ tools: 'codex', force: true }).execute(testDir);
-
-      const skillsDir = path.join(testDir, '.agents', 'skills');
-      expect(await fs.readFile(path.join(skillsDir, '.openspec-target'), 'utf-8')).toBe('codex\n');
-      const proposeSkill = await fs.readFile(
-        path.join(skillsDir, 'openspec-propose', 'SKILL.md'),
-        'utf-8'
-      );
-      expect(proposeSkill).toContain('$openspec-apply-change');
-      expect(proposeSkill).toContain('/openspec-apply-change');
+      ).toBe('agents\ncodex\n');
+      expect(await FileSystemUtils.fileExists(path.join(legacyPrompts, 'openspec-explore.md'))).toBe(false);
     });
 
     it('should consolidate an existing unmarked agents tree with legacy Codex skills', async () => {
@@ -812,8 +980,8 @@ metadata:
         path.join(skillsDir, 'openspec-propose', 'SKILL.md'),
         'utf-8'
       );
-      expect(proposeSkill).toContain('$openspec-apply-change');
-      expect(proposeSkill).toContain('/openspec-apply-change');
+      expect(proposeSkill).toContain('ask me to apply it');
+      expect(proposeSkill).not.toMatch(/\$openspec-|\/openspec-/);
       await expect(
         fs.access(path.join(testDir, '.codex', 'skills', 'openspec-propose', 'SKILL.md'))
       ).rejects.toThrow();
@@ -823,6 +991,12 @@ metadata:
       await new InitCommand({ tools: 'codex', force: true }).execute(testDir);
       const skillsDir = path.join(testDir, '.agents', 'skills');
       await fs.rm(path.join(skillsDir, '.openspec-target'));
+      // A tree from before 2.0, exactly as 1.9.0 wrote it in Codex's own
+      // `$openspec-` wording.
+      await fs.copyFile(
+        path.join(__dirname, '..', 'fixtures', 'released-output', 'v1.9.0-codex-agents-skills', 'openspec-propose', 'SKILL.md'),
+        path.join(skillsDir, 'openspec-propose', 'SKILL.md')
+      );
 
       await new UpdateCommand({ force: true }).execute(testDir);
 
@@ -831,24 +1005,11 @@ metadata:
         path.join(skillsDir, 'openspec-propose', 'SKILL.md'),
         'utf-8'
       );
-      expect(proposeSkill).toContain('$openspec-apply-change');
-      expect(proposeSkill).toContain('/openspec-apply-change');
+      expect(proposeSkill).toContain('ask me to apply it');
+      expect(proposeSkill).not.toMatch(/\$openspec-|\/openspec-/);
     });
 
-    it('should preserve agents ownership when it switches to commands-only', async () => {
-      await new InitCommand({ tools: 'codex', force: true }).execute(testDir);
-      setMockConfig({ featureFlags: {}, profile: 'core', delivery: 'commands' });
-
-      await new InitCommand({ tools: 'agents', force: true }).execute(testDir);
-
-      const skillsDir = path.join(testDir, '.agents', 'skills');
-      expect(await fs.readFile(path.join(skillsDir, '.openspec-target'), 'utf-8')).toBe('agents\n');
-      await expect(
-        fs.access(path.join(skillsDir, 'openspec-propose', 'SKILL.md'))
-      ).rejects.toThrow();
-    });
-
-    it('should not resurrect divergent legacy Codex skills after agents switches to commands-only', async () => {
+    it('should not pull divergent legacy Codex skills into the shared copy', async () => {
       await new InitCommand({ tools: 'agents', force: true }).execute(testDir);
       const canonicalSkills = path.join(testDir, '.agents', 'skills');
       const legacySkills = path.join(testDir, '.codex', 'skills');
@@ -857,41 +1018,20 @@ metadata:
         path.join(legacySkills, 'openspec-propose', 'SKILL.md'),
         'divergent legacy Codex skill\n'
       );
-      setMockConfig({ featureFlags: {}, profile: 'core', delivery: 'commands' });
 
       await updateCommand.execute(testDir);
       await updateCommand.execute(testDir);
 
-      expect(await fs.readFile(path.join(canonicalSkills, '.openspec-target'), 'utf-8')).toBe(
-        'agents\n'
-      );
-      await expect(
-        fs.access(path.join(canonicalSkills, 'openspec-propose', 'SKILL.md'))
-      ).rejects.toThrow();
+      // Codex is set up (from its old .codex skills) and invokes skills
+      // directly, so the shared copy stays for it, written from the templates:
+      // the divergent copy is never pulled into it.
+      expect(await fs.readFile(path.join(canonicalSkills, '.openspec-target'), 'utf-8')).toBe('agents\ncodex\n');
+      const shared = await fs.readFile(path.join(canonicalSkills, 'openspec-propose', 'SKILL.md'), 'utf-8');
+      expect(shared).toContain('name: openspec-propose');
+      expect(shared).not.toContain('divergent legacy Codex skill');
       expect(
         await fs.readFile(path.join(legacySkills, 'openspec-propose', 'SKILL.md'), 'utf-8')
       ).toBe('divergent legacy Codex skill\n');
-    });
-
-    it('should migrate legacy Codex skills under commands-only delivery', async () => {
-      await new InitCommand({ tools: 'codex', force: true }).execute(testDir);
-      await fs.rename(path.join(testDir, '.agents'), path.join(testDir, '.codex'));
-      await fs.rm(path.join(testDir, '.codex', 'skills', '.openspec-target'));
-      setMockConfig({ featureFlags: {}, profile: 'core', delivery: 'commands' });
-
-      await updateCommand.execute(testDir);
-
-      const skillsDir = path.join(testDir, '.agents', 'skills');
-      expect(await fs.readFile(path.join(skillsDir, '.openspec-target'), 'utf-8')).toBe('codex\n');
-      const proposeSkill = await fs.readFile(
-        path.join(skillsDir, 'openspec-propose', 'SKILL.md'),
-        'utf-8'
-      );
-      expect(proposeSkill).toContain('$openspec-apply-change');
-      expect(proposeSkill).toContain('/openspec-apply-change');
-      await expect(
-        fs.access(path.join(testDir, '.codex', 'skills', 'openspec-propose', 'SKILL.md'))
-      ).rejects.toThrow();
     });
 
     it('should not migrate legacy Codex skills through a symlink outside the project', async () => {
@@ -949,18 +1089,13 @@ metadata:
           path.join(legacySkillsDir, 'openspec-propose'),
           process.platform === 'win32' ? 'junction' : 'dir'
         );
-        const warningSpy = vi.spyOn(console, 'warn');
 
         await new UpdateCommand({ force: true }).execute(testDir);
 
         await expect(fs.readFile(outsideSkill, 'utf-8')).resolves.toContain(
           'name: openspec-propose'
         );
-        expect(
-          warningSpy.mock.calls.flat().map(String).some((entry) =>
-            entry.includes('resolves outside this project')
-          )
-        ).toBe(true);
+        expect(await fs.readFile(path.join(legacySkillsDir, 'openspec-propose/SKILL.md'), 'utf8')).toContain('name: openspec-propose');
       } finally {
         await fs.rm(outsideDir, { recursive: true, force: true });
       }
@@ -971,22 +1106,15 @@ metadata:
       const skillsDir = path.join(testDir, '.claude', 'skills');
 
       // Create at least one skill to mark tool as configured
-      await fs.mkdir(path.join(skillsDir, 'openspec-explore'), {
-        recursive: true,
-      });
-      await fs.writeFile(
-        path.join(skillsDir, 'openspec-explore', 'SKILL.md'),
-        'old content'
-      );
+      await writeReleasedSkill(skillsDir, 'openspec-explore');
 
       await updateCommand.execute(testDir);
 
-      // Verify core profile skill files were created/updated (propose, explore, apply, update, verify, sync, archive)
+      // Verify core profile skill files were created/updated (propose, explore, apply, update, sync, archive)
       const coreSkillNames = [
         'openspec-explore',
         'openspec-apply-change',
         'openspec-update-change',
-        'openspec-verify-change',
         'openspec-sync-specs',
         'openspec-archive-change',
         'openspec-propose',
@@ -1009,6 +1137,7 @@ metadata:
         'openspec-continue-change',
         'openspec-ff-change',
         'openspec-bulk-archive-change',
+        'openspec-verify-change',
       ];
 
       for (const skillName of nonCoreSkillNames) {
@@ -1020,262 +1149,207 @@ metadata:
 
     it('should update skill files for configured shared agents target', async () => {
       const skillsDir = path.join(testDir, '.agents', 'skills');
-      const exploreSkillDir = path.join(skillsDir, 'openspec-explore');
-      await fs.mkdir(exploreSkillDir, { recursive: true });
-      await fs.writeFile(path.join(exploreSkillDir, 'SKILL.md'), 'old content');
+      const proposeSkillDir = path.join(skillsDir, 'openspec-propose');
+      await fs.mkdir(proposeSkillDir, { recursive: true });
+      // A shared tree from before 2.0, exactly as 1.9.0 wrote it for the
+      // agents target.
+      const released = path.join(
+        __dirname, '..', 'fixtures', 'released-output', 'v1.9.0-agents-skills', 'openspec-propose', 'SKILL.md'
+      );
+      await fs.copyFile(released, path.join(proposeSkillDir, 'SKILL.md'));
 
       await updateCommand.execute(testDir);
 
       const updatedSkill = await fs.readFile(
-        path.join(exploreSkillDir, 'SKILL.md'),
+        path.join(proposeSkillDir, 'SKILL.md'),
         'utf-8'
       );
-      expect(updatedSkill).toContain('name: openspec-explore');
+      expect(updatedSkill).toContain('name: openspec-propose');
+      expect(updatedSkill).not.toBe(await fs.readFile(released, 'utf-8'));
     });
   });
 
-  describe('command updates', () => {
-    it('heals stale colon references for a filename-invoked tool (cursor)', async () => {
-      // The headline upgrade path for #1307: a project generated before the
-      // fix carries /opsx: references that Cursor's palette never registers.
-      // `openspec update` must rewrite both the command bodies and the skills.
-      const initCommand = new InitCommand({ tools: 'cursor', force: true });
-      await initCommand.execute(testDir);
-
-      const commandFile = path.join(testDir, '.cursor', 'commands', 'opsx-apply.md');
-      const skillFile = path.join(
-        testDir,
-        '.cursor',
-        'skills',
-        'openspec-apply-change',
-        'SKILL.md'
-      );
-      for (const file of [commandFile, skillFile]) {
-        const stale = (await fs.readFile(file, 'utf-8')).replace(/\/opsx-/g, '/opsx:');
-        await fs.writeFile(file, stale);
-      }
-      expect(await fs.readFile(commandFile, 'utf-8')).toContain('/opsx:apply');
-      expect(await fs.readFile(skillFile, 'utf-8')).toContain('/opsx:apply');
+  describe('command file removal', () => {
+    it('removes a generated Cursor command and heals stale colon references in its skill', async () => {
+      // A project from 1.x: a generated command beside a skill that still
+      // carries /opsx: references. 2.0 removes the command and rewrites the
+      // skill to name skills.
+      await new InitCommand({ tools: 'cursor', force: true }).execute(testDir);
+      const commandFile = await writeGeneratedCommand(testDir, 'cursor', 'apply');
+      // Cursor's skill is the one shared copy; a stale one carries /opsx:.
+      const skillFile = path.join(testDir, '.agents', 'skills', 'openspec-apply-change', 'SKILL.md');
+      await fs.appendFile(skillFile, '\nRun /opsx:apply next.\n');
 
       await new UpdateCommand({ force: true }).execute(testDir);
 
-      const command = await fs.readFile(commandFile, 'utf-8');
-      expect(command).toContain('/opsx-archive');
-      expect(command).not.toContain('/opsx:');
-
+      expect(await FileSystemUtils.fileExists(commandFile)).toBe(false);
       const skill = await fs.readFile(skillFile, 'utf-8');
       // Positive assertion too: a skill that simply dropped every reference
-      // would satisfy the negative one.
-      expect(skill).toContain('/opsx-apply');
-      expect(skill).not.toContain('/opsx:');
+      // would satisfy the negative one. The shared copy names skills.
+      expect(skill).toContain('name: openspec-');
+      expect(skill).not.toMatch(/\/opsx[:-]/);
     });
 
-    it('keeps namespaced references for claude while hyphenating qwen in one run', async () => {
-      const initCommand = new InitCommand({ tools: 'claude,qwen', force: true });
-      await initCommand.execute(testDir);
+    it('cleans up after Amazon Q, which is retired, keeping what the user edited', async () => {
+      // A 1.x project set up for Amazon Q and Claude: Amazon Q's prompts and
+      // skills, exactly as release 1.10.0 wrote them, one prompt edited.
+      const fixtures = path.join(__dirname, '..', 'fixtures', 'released-output', 'v1.10.0-amazonq');
+      const write = async (from: string, to: string, extra = '') => {
+        const target = path.join(testDir, '.amazonq', to);
+        await fs.mkdir(path.dirname(target), { recursive: true });
+        await fs.writeFile(target, (await fs.readFile(path.join(fixtures, from), 'utf-8')) + extra);
+        return target;
+      };
+      const untouched = await write('prompts/opsx-explore.md', 'prompts/opsx-explore.md');
+      const skill = await write('skills/openspec-explore/SKILL.md', 'skills/openspec-explore/SKILL.md');
+      const edited = await write('prompts/opsx-apply.md', 'prompts/opsx-apply.md', '\nOur step.\n');
+      const editedText = await fs.readFile(edited, 'utf-8');
+      await writeReleasedSkill(path.join(testDir, '.claude', 'skills'), 'openspec-explore');
+      const consoleSpy = vi.spyOn(console, 'log');
+
+      await new UpdateCommand().execute(testDir);
+
+      expect(await FileSystemUtils.fileExists(untouched)).toBe(false);
+      expect(await FileSystemUtils.fileExists(skill)).toBe(false);
+      expect(await fs.readFile(edited, 'utf-8')).toBe(editedText);
+      const logs = consoleSpy.mock.calls.flat().map(String);
+      expect(logs.some((entry) => entry.includes('Amazon Q Developer is no longer supported'))).toBe(true);
+      expect(logs.some((entry) => entry.includes(path.join('.amazonq', 'prompts', 'opsx-apply.md')))).toBe(true);
+      // Claude is set up as usual, and Amazon Q is not listed.
+      const list = await fs.readFile(path.join(testDir, '.agents', 'skills', '.openspec-target'), 'utf-8');
+      expect(list).toContain('claude');
+      expect(list).not.toContain('amazon-q');
+
+      consoleSpy.mockClear();
+      await new UpdateCommand().execute(testDir);
+      expect(consoleSpy.mock.calls.flat().map(String).some((entry) => entry.includes('up to date'))).toBe(true);
+    });
+
+    it('should migrate Kilo commands without deleting unrelated workflows', async () => {
+      const skillsDir = path.join(testDir, '.kilocode', 'skills');
+      await writeReleasedSkill(skillsDir, 'openspec-explore');
+
+      const legacyDir = path.join(testDir, '.kilocode', 'workflows');
+      await fs.mkdir(legacyDir, { recursive: true });
+      await fs.writeFile(path.join(legacyDir, 'opsx-explore.md'), 'old OpenSpec command');
+      await fs.writeFile(path.join(legacyDir, 'opsx-custom.md'), 'user workflow');
 
       await new UpdateCommand({ force: true }).execute(testDir);
 
-      const claudeCommand = await fs.readFile(
-        path.join(testDir, '.claude', 'commands', 'opsx', 'apply.md'),
-        'utf-8'
-      );
-      expect(claudeCommand).toContain('/opsx:archive');
-      expect(claudeCommand).not.toContain('/opsx-archive');
+      expect(await FileSystemUtils.fileExists(path.join(legacyDir, 'opsx-explore.md'))).toBe(false);
+      expect(await fs.readFile(path.join(legacyDir, 'opsx-custom.md'), 'utf-8')).toBe('user workflow');
 
-      const qwenCommand = await fs.readFile(
-        path.join(testDir, '.qwen', 'commands', 'opsx-apply.md'),
-        'utf-8'
-      );
-      expect(qwenCommand).toContain('/opsx-archive');
-      expect(qwenCommand).not.toContain('/opsx:');
-
-      const qwenSkill = await fs.readFile(
-        path.join(testDir, '.qwen', 'skills', 'openspec-apply-change', 'SKILL.md'),
-        'utf-8'
-      );
-      expect(qwenSkill).toContain('/opsx-apply');
-      expect(qwenSkill).not.toContain('/opsx:');
-
-      const claudeSkill = await fs.readFile(
-        path.join(testDir, '.claude', 'skills', 'openspec-apply-change', 'SKILL.md'),
-        'utf-8'
-      );
-      expect(claudeSkill).toContain('/opsx:apply');
-      expect(claudeSkill).not.toContain('/opsx-');
+      // No replacement command is written; the shared skill does the work.
+      expect(await FileSystemUtils.fileExists(path.join(testDir, '.kilo', 'command', 'opsx-explore.md'))).toBe(false);
+      expect(
+        await fs.readFile(path.join(testDir, '.agents', 'skills', 'openspec-explore', 'SKILL.md'), 'utf-8')
+      ).toContain('name: openspec-explore');
     });
 
-    it('heals stale slash references for a prompt-library tool (amazon-q)', async () => {
-      // Amazon Q registers no slash command at all: .amazonq/prompts files are
-      // its prompt library, invoked with @. A project generated before this fix
-      // carries /opsx: references that Amazon Q answers to under no spelling.
-      const initCommand = new InitCommand({ tools: 'amazon-q', force: true });
-      await initCommand.execute(testDir);
-
-      const promptFile = path.join(testDir, '.amazonq', 'prompts', 'opsx-apply.md');
-      const skillFile = path.join(
-        testDir,
-        '.amazonq',
-        'skills',
-        'openspec-apply-change',
-        'SKILL.md'
-      );
-      for (const file of [promptFile, skillFile]) {
-        const stale = (await fs.readFile(file, 'utf-8')).replace(/@opsx-/g, '/opsx:');
-        await fs.writeFile(file, stale);
-      }
-      expect(await fs.readFile(promptFile, 'utf-8')).toContain('/opsx:apply');
-
-      await new UpdateCommand({ force: true }).execute(testDir);
-
-      for (const file of [promptFile, skillFile]) {
-        const refreshed = await fs.readFile(file, 'utf-8');
-        // Positive assertion too: dropping every reference would satisfy the
-        // negative ones. And no stray slash may survive the rewrite.
-        expect(refreshed).toContain('@opsx-apply');
-        expect(refreshed).not.toContain('/opsx:');
-        expect(refreshed).not.toContain('/opsx-');
-      }
-      // The prompt body cross-references other prompts; those move too.
-      expect(await fs.readFile(promptFile, 'utf-8')).toContain('@opsx-archive');
-    });
-
-    it('should update opsx commands for configured Claude tool', async () => {
-      // Set up a configured Claude tool
-      const skillsDir = path.join(testDir, '.claude', 'skills');
-      await fs.mkdir(path.join(skillsDir, 'openspec-explore'), {
-        recursive: true,
-      });
-      await fs.writeFile(
-        path.join(skillsDir, 'openspec-explore', 'SKILL.md'),
-        'old content'
-      );
+    it('should discover a commands-only SourceCraft Code Assistant install, set up skills, and keep custom files', async () => {
+      // A 1.x commands-only install: generated commands, an edited one, and
+      // the user's own command and skill.
+      const toolDir = path.join(testDir, '.codeassistant');
+      const generated = await writeGeneratedCommand(testDir, 'codeassistant', 'propose', ['propose', 'apply']);
+      const edited = await writeGeneratedCommand(testDir, 'codeassistant', 'apply', ['propose', 'apply']);
+      await fs.appendFile(edited, '\nteam step\n');
+      const customCommand = path.join(toolDir, 'commands', 'opsx-custom.md');
+      const customSkill = path.join(toolDir, 'skills', 'custom-review', 'SKILL.md');
+      await fs.mkdir(path.dirname(customSkill), { recursive: true });
+      await fs.writeFile(customCommand, 'custom command');
+      await fs.writeFile(customSkill, 'custom skill');
+      const consoleSpy = vi.spyOn(console, 'log');
 
       await updateCommand.execute(testDir);
 
-      // Check opsx command files were created
-      const commandsDir = path.join(testDir, '.claude', 'commands', 'opsx');
-      const exploreCmd = path.join(commandsDir, 'explore.md');
-      const exists = await FileSystemUtils.fileExists(exploreCmd);
-      expect(exists).toBe(true);
+      expect(await FileSystemUtils.fileExists(generated)).toBe(false);
+      expect(await fs.readFile(edited, 'utf-8')).toContain('team step');
+      const logs = consoleSpy.mock.calls.flat().map(String);
+      expect(logs.some((entry) => entry.includes('Kept 1 command file that does not match'))).toBe(true);
+      expect(await fs.readFile(customCommand, 'utf-8')).toBe('custom command');
+      expect(await fs.readFile(customSkill, 'utf-8')).toBe('custom skill');
 
-      const content = await fs.readFile(exploreCmd, 'utf-8');
-      expect(content).toContain('---');
-      expect(content).toContain('name:');
-      expect(content).toContain('description:');
-      expect(content).toContain('category:');
-      expect(content).toContain('tags:');
-    });
-
-    it('should generate ZCode commands under .zcode without creating .agents', async () => {
-      // Mark ZCode as configured with an outdated generatedBy so update picks it up
-      const skillsDir = path.join(testDir, '.zcode', 'skills');
-      await fs.mkdir(path.join(skillsDir, 'openspec-explore'), { recursive: true });
-      await fs.writeFile(
-        path.join(skillsDir, 'openspec-explore', 'SKILL.md'),
-        '---\nmetadata:\n  generatedBy: "0.0.1"\n---\nold content\n'
-      );
-
-      await updateCommand.execute(testDir);
-
-      // Commands regenerated under .zcode/commands/opsx
-      const exploreCmd = path.join(testDir, '.zcode', 'commands', 'opsx', 'explore.md');
-      expect(await FileSystemUtils.fileExists(exploreCmd)).toBe(true);
-
-      const cmdContent = await fs.readFile(exploreCmd, 'utf-8');
-      expect(cmdContent).toContain('---');
-      expect(cmdContent).toContain('name:');
-      expect(cmdContent).toContain('description:');
-      expect(cmdContent).toContain('category:');
-      expect(cmdContent).toContain('tags:');
-
-      // Skill refreshed under .zcode
-      const refreshedSkill = await fs.readFile(
-        path.join(skillsDir, 'openspec-explore', 'SKILL.md'),
+      // SourceCraft reads the one shared copy, which names skills plainly.
+      const skillContent = await fs.readFile(
+        path.join(testDir, '.agents', 'skills', 'openspec-apply-change', 'SKILL.md'),
         'utf-8'
       );
-      expect(refreshedSkill).not.toContain('old content');
+      expect(skillContent).toContain('ask to archive this change');
+      expect(skillContent).not.toMatch(/\/opsx[:-]/);
+      expect(getConfiguredToolsForProfileSync(testDir)).toContain('codeassistant');
 
-      // .agents must never be created during update
-      await expect(fs.access(path.join(testDir, '.agents'))).rejects.toThrow();
-    });
-
-    it('should update core profile opsx commands when tool is configured', async () => {
-      // Set up a configured tool
-      const skillsDir = path.join(testDir, '.claude', 'skills');
-      await fs.mkdir(path.join(skillsDir, 'openspec-explore'), {
-        recursive: true,
-      });
-      await fs.writeFile(
-        path.join(skillsDir, 'openspec-explore', 'SKILL.md'),
-        'old content'
-      );
-
+      consoleSpy.mockClear();
       await updateCommand.execute(testDir);
-
-      // Verify core profile commands were created (propose, explore, apply, update, verify, sync, archive)
-      const coreCommandIds = ['explore', 'apply', 'update', 'verify', 'sync', 'archive', 'propose'];
-      const commandsDir = path.join(testDir, '.claude', 'commands', 'opsx');
-      for (const cmdId of coreCommandIds) {
-        const cmdFile = path.join(commandsDir, `${cmdId}.md`);
-        const exists = await FileSystemUtils.fileExists(cmdFile);
-        expect(exists).toBe(true);
-      }
-
-      // Verify non-core commands are NOT created
-      const nonCoreCommandIds = ['new', 'continue', 'ff', 'bulk-archive'];
-      for (const cmdId of nonCoreCommandIds) {
-        const cmdFile = path.join(commandsDir, `${cmdId}.md`);
-        const exists = await FileSystemUtils.fileExists(cmdFile);
-        expect(exists).toBe(false);
-      }
+      expect(consoleSpy.mock.calls.flat().map(String).some((entry) => entry.includes('up to date'))).toBe(true);
     });
 
-    it('should refresh both Devin Desktop surfaces with the right invocation syntax', async () => {
-      // Set up Devin Desktop directory with a skill to indicate it's configured
-      const skillsDir = path.join(testDir, '.devin', 'skills');
-      await fs.mkdir(path.join(skillsDir, 'openspec-apply-change'), {
-        recursive: true,
-      });
-      const skillFile = path.join(skillsDir, 'openspec-apply-change', 'SKILL.md');
-      await fs.writeFile(skillFile, 'old content');
-
-      await updateCommand.execute(testDir);
-
-      // Workflows are invoked by filename, so their bodies use `/opsx-*`.
-      const workflow = path.join(testDir, '.devin', 'workflows', 'opsx-apply.md');
-      expect(await FileSystemUtils.fileExists(workflow)).toBe(true);
-
-      const workflowContent = await fs.readFile(workflow, 'utf-8');
-      expect(workflowContent).toMatch(/^---\nname: "/);
-      expect(workflowContent).toContain('/opsx-');
-      expect(workflowContent).not.toContain('/opsx:');
-
-      // Skills are refreshed too, and point at skills — the Devin Local agent
-      // has no workflows to point at.
-      const skillContent = await fs.readFile(skillFile, 'utf-8');
-      expect(skillContent).not.toContain('old content');
-      expect(skillContent).toContain('/openspec-apply-change');
-      expect(skillContent).not.toContain('/opsx:');
-      expect(skillContent).not.toContain('/opsx-');
-    });
-
-    it('should update command files when tool is configured via commands-only delivery without skills', async () => {
+    it('should set up skills for a commands-only Claude install and remove its generated commands', async () => {
       setMockConfig({ featureFlags: {}, profile: 'core', delivery: 'commands' });
-      const commandsDir = path.join(testDir, '.claude', 'commands', 'opsx');
-      await fs.mkdir(commandsDir, { recursive: true });
       const coreCommandIds = ['explore', 'apply', 'update', 'sync', 'archive', 'propose'];
+      const commandFiles: string[] = [];
       for (const cmdId of coreCommandIds) {
-        await fs.writeFile(path.join(commandsDir, `${cmdId}.md`), 'old command content');
+        commandFiles.push(await writeGeneratedCommand(testDir, 'claude', cmdId, coreCommandIds));
       }
+      const consoleSpy = vi.spyOn(console, 'log');
 
       await updateCommand.execute(testDir);
 
-      for (const cmdId of coreCommandIds) {
-        const updatedContent = await fs.readFile(path.join(commandsDir, `${cmdId}.md`), 'utf-8');
-        expect(updatedContent).not.toBe('old command content');
-        expect(updatedContent).toContain('---');
+      for (const file of commandFiles) {
+        expect(await FileSystemUtils.fileExists(file)).toBe(false);
       }
+      expect(consoleSpy).toHaveBeenCalledWith(
+        expect.stringContaining('Removed: 6 command files (OpenSpec 2.0 installs skills only)')
+      );
+      expect(await fs.readFile(
+        path.join(testDir, '.claude', 'skills', 'openspec-propose', 'SKILL.md'), 'utf-8'
+      )).toContain('name: openspec-propose');
+
+      consoleSpy.mockClear();
+      await updateCommand.execute(testDir);
+      const logs = consoleSpy.mock.calls.flat().map(String);
+      expect(logs.some((entry) => entry.includes('up to date'))).toBe(true);
+      expect(logs.some((entry) => entry.includes('Updating 1 tool(s)'))).toBe(false);
+    });
+  });
+
+  describe('migrating to skills-only', () => {
+    it('deletes generated command files but keeps one the user edited', async () => {
+      // The migration path for #2022: 2.0 clears the generated commands
+      // without discarding a user's own work.
+      await new InitCommand({ tools: 'claude', force: true }).execute(testDir);
+      const proposeCmd = await writeGeneratedCommand(testDir, 'claude', 'propose');
+      const applyCmd = await writeGeneratedCommand(testDir, 'claude', 'apply');
+      const edited = `${await fs.readFile(proposeCmd, 'utf-8')}\n<!-- team step -->\n`;
+      await fs.writeFile(proposeCmd, edited);
+
+      const consoleSpy = vi.spyOn(console, 'log');
+      await new UpdateCommand({ force: true }).execute(testDir);
+
+      // The skill is in place, so the workflow still works...
+      expect(
+        await FileSystemUtils.fileExists(
+          path.join(testDir, '.claude', 'skills', 'openspec-propose', 'SKILL.md')
+        )
+      ).toBe(true);
+      // ...the untouched command is gone...
+      expect(await FileSystemUtils.fileExists(applyCmd)).toBe(false);
+      // ...and the edited one survives byte-for-byte, named in the output.
+      expect(await fs.readFile(proposeCmd, 'utf-8')).toBe(edited);
+      const logs = consoleSpy.mock.calls.flat().map(String);
+      expect(
+        logs.some((entry) => entry.includes('Kept 1 command file that does not match'))
+      ).toBe(true);
+      expect(
+        logs.some((entry) => entry.includes(path.join('.claude', 'commands', 'opsx', 'propose.md')))
+      ).toBe(true);
+
+      // A kept file is not drift: the next plain update finds nothing to sync.
+      consoleSpy.mockClear();
+      await new UpdateCommand().execute(testDir);
+      const nextLogs = consoleSpy.mock.calls.flat().map(String);
+      expect(nextLogs.some((entry) => entry.includes('config sync'))).toBe(false);
+      expect(nextLogs.some((entry) => entry.includes('Kept 1 command file'))).toBe(false);
+      expect(await fs.readFile(proposeCmd, 'utf-8')).toBe(edited);
     });
   });
 
@@ -1283,23 +1357,11 @@ metadata:
     it('should update multiple configured tools', async () => {
       // Set up Claude
       const claudeSkillsDir = path.join(testDir, '.claude', 'skills');
-      await fs.mkdir(path.join(claudeSkillsDir, 'openspec-explore'), {
-        recursive: true,
-      });
-      await fs.writeFile(
-        path.join(claudeSkillsDir, 'openspec-explore', 'SKILL.md'),
-        'old'
-      );
+      await writeReleasedSkill(claudeSkillsDir, 'openspec-explore');
 
       // Set up Cursor
       const cursorSkillsDir = path.join(testDir, '.cursor', 'skills');
-      await fs.mkdir(path.join(cursorSkillsDir, 'openspec-explore'), {
-        recursive: true,
-      });
-      await fs.writeFile(
-        path.join(cursorSkillsDir, 'openspec-explore', 'SKILL.md'),
-        'old'
-      );
+      await writeReleasedSkill(cursorSkillsDir, 'openspec-explore');
 
       const consoleSpy = vi.spyOn(console, 'log');
 
@@ -1317,109 +1379,15 @@ metadata:
       );
       expect(claudeSkill).toContain('name: openspec-explore');
 
-      // Verify Cursor skills updated
-      const cursorSkill = await fs.readFile(
-        path.join(cursorSkillsDir, 'openspec-explore', 'SKILL.md'),
+      // Cursor reads the one shared copy (Claude's link points at it too);
+      // its own old copy is gone, so it isn't loaded twice.
+      const sharedSkill = await fs.readFile(
+        path.join(testDir, '.agents', 'skills', 'openspec-explore', 'SKILL.md'),
         'utf-8'
       );
-      expect(cursorSkill).toContain('name: openspec-explore');
+      expect(sharedSkill).toBe(claudeSkill);
+      expect(await FileSystemUtils.fileExists(path.join(cursorSkillsDir, 'openspec-explore', 'SKILL.md'))).toBe(false);
 
-      consoleSpy.mockRestore();
-    });
-
-    it('should update Qwen tool with correct command format', async () => {
-      // Set up Qwen
-      const qwenSkillsDir = path.join(testDir, '.qwen', 'skills');
-      await fs.mkdir(path.join(qwenSkillsDir, 'openspec-explore'), {
-        recursive: true,
-      });
-      await fs.writeFile(
-        path.join(qwenSkillsDir, 'openspec-explore', 'SKILL.md'),
-        'old'
-      );
-
-      await updateCommand.execute(testDir);
-
-      // Check Qwen command format (Markdown) - Qwen uses flat path structure: opsx-<id>.md
-      const qwenCmd = path.join(
-        testDir,
-        '.qwen',
-        'commands',
-        'opsx-explore.md'
-      );
-      const exists = await FileSystemUtils.fileExists(qwenCmd);
-      expect(exists).toBe(true);
-
-      const content = await fs.readFile(qwenCmd, 'utf-8');
-      expect(content).toContain('---');
-      expect(content).toContain('description:');
-    });
-
-    it('should update Command Code tool and regenerate its flat command', async () => {
-      // A configured Command Code install is detected by its skills dir
-      const commandCodeSkillsDir = path.join(testDir, '.commandcode', 'skills');
-      await fs.mkdir(path.join(commandCodeSkillsDir, 'openspec-explore'), {
-        recursive: true,
-      });
-      await fs.writeFile(
-        path.join(commandCodeSkillsDir, 'openspec-explore', 'SKILL.md'),
-        'old'
-      );
-
-      await updateCommand.execute(testDir);
-
-      // Adapter-backed: update regenerates .commandcode/commands/opsx-<id>.md
-      const commandCodeCmd = path.join(
-        testDir,
-        '.commandcode',
-        'commands',
-        'opsx-explore.md'
-      );
-      expect(await FileSystemUtils.fileExists(commandCodeCmd)).toBe(true);
-
-      // Plain Markdown (no frontmatter) with the argument placeholder injected
-      const content = await fs.readFile(commandCodeCmd, 'utf-8');
-      expect(content).not.toMatch(/^---\n/);
-      expect(content).toContain('**Provided arguments**: $ARGUMENTS');
-    });
-
-    it('should repair stale OpenCode commands-only installs once', async () => {
-      setMockConfig({ featureFlags: {}, profile: 'core', delivery: 'commands' });
-      const commandsDir = path.join(testDir, '.opencode', 'commands');
-      const coreCommandIds = [
-        'explore',
-        'apply',
-        'update',
-        'sync',
-        'archive',
-        'propose',
-      ];
-      await fs.mkdir(commandsDir, { recursive: true });
-      for (const commandId of coreCommandIds) {
-        await fs.writeFile(
-          path.join(commandsDir, `opsx-${commandId}.md`),
-          'old command without arguments'
-        );
-      }
-
-      await updateCommand.execute(testDir);
-
-      for (const commandId of coreCommandIds) {
-        const content = await fs.readFile(
-          path.join(commandsDir, `opsx-${commandId}.md`),
-          'utf-8'
-        );
-        expect(content.match(/\$ARGUMENTS/g)).toHaveLength(1);
-        expect(content).toContain('**Provided arguments**: $ARGUMENTS');
-        expect(content).not.toContain('old command without arguments');
-      }
-
-      const consoleSpy = vi.spyOn(console, 'log');
-      await updateCommand.execute(testDir);
-
-      const logCalls = consoleSpy.mock.calls.flat().map(String);
-      expect(logCalls.some((entry) => entry.includes('up to date'))).toBe(true);
-      expect(logCalls.some((entry) => entry.includes('Updating 1 tool(s)'))).toBe(false);
       consoleSpy.mockRestore();
     });
 
@@ -1427,12 +1395,15 @@ metadata:
       // A project set up before the Devin Desktop rebrand: OpenSpec skills and
       // workflows under .windsurf/, alongside files the user wrote themselves.
       const legacySkillDir = path.join(testDir, '.windsurf', 'skills', 'openspec-explore');
-      await fs.mkdir(legacySkillDir, { recursive: true });
-      await fs.writeFile(path.join(legacySkillDir, 'SKILL.md'), 'old skill content');
+      await writeReleasedSkill(path.dirname(legacySkillDir), 'openspec-explore');
 
+      // A workflow 1.x generated, moved back to where Windsurf kept it.
       const legacyWorkflows = path.join(testDir, '.windsurf', 'workflows');
       await fs.mkdir(legacyWorkflows, { recursive: true });
-      await fs.writeFile(path.join(legacyWorkflows, 'opsx-explore.md'), 'old workflow content');
+      await fs.rename(
+        await writeGeneratedCommand(testDir, 'devin', 'explore'),
+        path.join(legacyWorkflows, 'opsx-explore.md')
+      );
 
       // User-owned content that must survive untouched
       const userSkillDir = path.join(testDir, '.windsurf', 'skills', 'my-custom-skill');
@@ -1443,18 +1414,17 @@ metadata:
       // Tests run non-interactively, so the consent-gated move is taken.
       await updateCommand.execute(testDir);
 
-      // Both surfaces now live under .devin and were refreshed
-      const migratedSkill = await fs.readFile(
-        path.join(testDir, '.devin', 'skills', 'openspec-explore', 'SKILL.md'),
-        'utf-8'
-      );
-      expect(migratedSkill).not.toContain('old skill content');
-      const migratedWorkflow = await fs.readFile(
-        path.join(testDir, '.devin', 'workflows', 'opsx-explore.md'),
-        'utf-8'
-      );
-      expect(migratedWorkflow).not.toContain('old workflow content');
-      expect(migratedWorkflow).toContain('---');
+      // The skill is the one shared copy Devin reads, so the moved old copy is
+      // not kept in .devin either; the generated workflow is removed, not moved.
+      expect(
+        await FileSystemUtils.fileExists(path.join(testDir, '.devin', 'skills', 'openspec-explore', 'SKILL.md'))
+      ).toBe(true);
+      expect(
+        await fs.readFile(path.join(testDir, '.agents', 'skills', 'openspec-explore', 'SKILL.md'), 'utf-8')
+      ).toContain('name: openspec-explore');
+      expect(
+        await FileSystemUtils.fileExists(path.join(testDir, '.devin', 'workflows', 'opsx-explore.md'))
+      ).toBe(false);
 
       // The OpenSpec-managed originals are gone; the user's files are not
       await expect(fs.access(legacySkillDir)).rejects.toThrow();
@@ -1566,11 +1536,10 @@ metadata:
       );
     });
 
-    it('should not carry a user file into a skill directory that commands-only delivery deletes', async () => {
+    it('should not carry a user file along with a legacy SKILL.md it moves', async () => {
       // Only SKILL.md may cross. The destination is a directory OpenSpec owns
-      // and removes on its own under commands-only delivery, so moving the
-      // whole legacy directory would hand the user's file to that removal.
-      setMockConfig({ featureFlags: {}, profile: 'core', delivery: 'commands' });
+      // and may remove on its own, so moving the whole legacy directory would
+      // hand the user's file to that removal.
       const legacySkill = path.join(testDir, '.windsurf', 'skills', 'openspec-explore');
       await fs.mkdir(legacySkill, { recursive: true });
       await fs.writeFile(path.join(legacySkill, 'SKILL.md'), 'stale');
@@ -1651,6 +1620,68 @@ metadata:
   });
 
   describe('error handling', () => {
+    it('should report a failed legacy-only Codex bootstrap to automation', async () => {
+      setMockConfig({ featureFlags: {}, profile: 'core', delivery: 'commands' });
+
+      const prompt = await createLegacyCodexPrompt();
+      failCodexSkillWrites();
+
+      await expect(new UpdateCommand({ force: true }).execute(testDir)).rejects.toThrow(
+        'OpenSpec update failed for: Codex'
+      );
+      await expect(fs.access(prompt)).resolves.toBeUndefined();
+      await expect(
+        fs.access(path.join(testDir, '.agents', 'skills', 'openspec-explore', 'SKILL.md'))
+      ).rejects.toThrow();
+    });
+
+    it('should report a failed bootstrap when configured tools are already current', async () => {
+      setMockConfig({ featureFlags: {}, profile: 'core', delivery: 'commands' });
+      await new InitCommand({ tools: 'cursor', force: true }).execute(testDir);
+
+      await rememberProjectSkills(testDir);
+      await createLegacyCodexPrompt();
+
+      interactiveState.value = true;
+      confirmMock.mockResolvedValue(true);
+      searchableMultiSelectMock.mockResolvedValue(['codex']);
+
+      failCodexSkillWrites();
+      const consoleSpy = vi.spyOn(console, 'log');
+
+      await expect(new UpdateCommand().execute(testDir)).rejects.toThrow(
+        'OpenSpec update failed for: Codex'
+      );
+      expect(consoleSpy).toHaveBeenCalledWith(expect.stringContaining('All 1 tool(s) up to date'));
+    });
+
+    it('should report a failed bootstrap after declining an unrelated migration', async () => {
+      setMockConfig({ featureFlags: {}, profile: 'core', delivery: 'commands' });
+
+      const legacySkill = path.join(
+        testDir,
+        '.windsurf',
+        'skills',
+        'openspec-explore',
+        'SKILL.md'
+      );
+      await fs.mkdir(path.dirname(legacySkill), { recursive: true });
+      await fs.writeFile(legacySkill, 'legacy skill');
+
+      await createLegacyCodexPrompt();
+
+      interactiveState.value = true;
+      confirmMock.mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+      searchableMultiSelectMock.mockResolvedValue(['codex']);
+
+      failCodexSkillWrites();
+
+      await expect(new UpdateCommand().execute(testDir)).rejects.toThrow(
+        'OpenSpec update failed for: Codex'
+      );
+      expect(await fs.readFile(legacySkill, 'utf-8')).toBe('legacy skill');
+    });
+
     it('should preserve legacy Codex skills and prompts when canonical generation fails', async () => {
       const legacySkill = path.join(
         testDir,
@@ -1665,8 +1696,9 @@ metadata:
 
       const prompt = path.join(process.env.CODEX_HOME!, 'prompts', 'opsx-explore.md');
       await fs.mkdir(path.dirname(prompt), { recursive: true });
-      await fs.writeFile(prompt, 'legacy prompt');
+      await fs.writeFile(prompt, releasedCodexPrompt('opsx-explore.md'));
 
+      failSkillFetch();
       const originalWriteFile = FileSystemUtils.writeFile.bind(FileSystemUtils);
       vi.spyOn(FileSystemUtils, 'writeFile').mockImplementation(async (filePath, content) => {
         if (filePath.includes(`${path.sep}.agents${path.sep}`) && filePath.endsWith('SKILL.md')) {
@@ -1685,15 +1717,10 @@ metadata:
     it('should report tool update failures to automation', async () => {
       // Set up a configured tool
       const skillsDir = path.join(testDir, '.claude', 'skills');
-      await fs.mkdir(path.join(skillsDir, 'openspec-explore'), {
-        recursive: true,
-      });
-      await fs.writeFile(
-        path.join(skillsDir, 'openspec-explore', 'SKILL.md'),
-        'old'
-      );
+      await writeReleasedSkill(skillsDir, 'openspec-explore');
 
       // Mock writeFile to fail for skills
+      failSkillFetch();
       const originalWriteFile = FileSystemUtils.writeFile.bind(FileSystemUtils);
       const writeSpy = vi
         .spyOn(FileSystemUtils, 'writeFile')
@@ -1719,89 +1746,47 @@ metadata:
       consoleSpy.mockRestore();
     });
 
-    it('should continue updating other tools when one fails', async () => {
-      // Set up Claude and Cursor
-      const claudeSkillsDir = path.join(testDir, '.claude', 'skills');
-      await fs.mkdir(path.join(claudeSkillsDir, 'openspec-explore'), {
-        recursive: true,
-      });
-      await fs.writeFile(
-        path.join(claudeSkillsDir, 'openspec-explore', 'SKILL.md'),
-        'old'
-      );
+    // Kiro's own skills folder holds a 1.x copy that OpenSpec may not replace
+    // (read-only folder), so Kiro's links fail. POSIX permissions only.
+    async function lockKiroSkills(): Promise<() => Promise<void>> {
+      const kiroSkills = path.join(testDir, '.kiro', 'skills');
+      await writeReleasedSkill(kiroSkills, 'openspec-explore');
+      await fs.chmod(kiroSkills, 0o555);
+      return () => fs.chmod(kiroSkills, 0o755);
+    }
 
-      const cursorSkillsDir = path.join(testDir, '.cursor', 'skills');
-      await fs.mkdir(path.join(cursorSkillsDir, 'openspec-explore'), {
-        recursive: true,
-      });
-      await fs.writeFile(
-        path.join(cursorSkillsDir, 'openspec-explore', 'SKILL.md'),
-        'old'
-      );
-
-      // Mock writeFile to fail only for Claude
-      const originalWriteFile = FileSystemUtils.writeFile.bind(FileSystemUtils);
-      const writeSpy = vi
-        .spyOn(FileSystemUtils, 'writeFile')
-        .mockImplementation(async (filePath, content) => {
-          if (filePath.includes('.claude') && filePath.includes('SKILL.md')) {
-            throw new Error('EACCES: permission denied');
-          }
-          return originalWriteFile(filePath, content);
-        });
-
+    it.skipIf(process.platform === 'win32')('should continue updating other tools when one fails', async () => {
+      // Kiro and Cursor, both set up; Cursor reads the shared copy.
+      await writeReleasedSkill(path.join(testDir, '.cursor', 'skills'), 'openspec-explore');
+      const unlock = await lockKiroSkills();
       const consoleSpy = vi.spyOn(console, 'log');
 
-      await expect(updateCommand.execute(testDir)).rejects.toThrow(
-        'OpenSpec update failed for: Claude Code'
-      );
+      try {
+        await expect(updateCommand.execute(testDir)).rejects.toThrow('OpenSpec update failed for: Kiro');
+      } finally {
+        await unlock();
+      }
 
-      // Cursor should still be updated - check the actual format from ora spinner
-      expect(consoleSpy).toHaveBeenCalledWith(
-        expect.stringContaining('Updated: Cursor')
-      );
-
-      // Claude should be reported as failed
-      expect(consoleSpy).toHaveBeenCalledWith(
-        expect.stringContaining('Failed')
-      );
-
+      expect(consoleSpy).toHaveBeenCalledWith(expect.stringContaining('Updated: Cursor'));
+      expect(consoleSpy).toHaveBeenCalledWith(expect.stringContaining('Failed'));
       // Cursor succeeded, so its IDE process still needs to reload the changes.
-      expect(consoleSpy).toHaveBeenCalledWith(
-        expect.stringContaining('Restart your IDE')
-      );
-
-      writeSpy.mockRestore();
+      expect(consoleSpy).toHaveBeenCalledWith(expect.stringContaining('Restart your IDE'));
       consoleSpy.mockRestore();
     });
 
-    it('should not suggest an IDE restart when only the IDE tool fails', async () => {
-      const claudeSkill = path.join(testDir, '.claude', 'skills', 'openspec-explore', 'SKILL.md');
-      const cursorSkill = path.join(testDir, '.cursor', 'skills', 'openspec-explore', 'SKILL.md');
-      await fs.mkdir(path.dirname(claudeSkill), { recursive: true });
-      await fs.mkdir(path.dirname(cursorSkill), { recursive: true });
-      await fs.writeFile(claudeSkill, 'old');
-      await fs.writeFile(cursorSkill, 'old');
-
-      const originalWriteFile = FileSystemUtils.writeFile.bind(FileSystemUtils);
-      vi.spyOn(FileSystemUtils, 'writeFile').mockImplementation(async (filePath, content) => {
-        if (filePath.includes('.cursor') && filePath.includes('SKILL.md')) {
-          throw new Error('EACCES: permission denied');
-        }
-        return originalWriteFile(filePath, content);
-      });
-
+    it.skipIf(process.platform === 'win32')('should not suggest an IDE restart when only the IDE tool fails', async () => {
+      // Kiro is an IDE tool, Claude a CLI. Kiro's links fail; Claude's work.
+      await writeReleasedSkill(path.join(testDir, '.claude', 'skills'), 'openspec-explore');
+      const unlock = await lockKiroSkills();
       const consoleSpy = vi.spyOn(console, 'log');
 
-      await expect(updateCommand.execute(testDir)).rejects.toThrow(
-        'OpenSpec update failed for: Cursor'
-      );
-      expect(consoleSpy).toHaveBeenCalledWith(
-        expect.stringContaining('Updated: Claude Code')
-      );
-      expect(consoleSpy).not.toHaveBeenCalledWith(
-        expect.stringContaining('Restart your IDE')
-      );
+      try {
+        await expect(updateCommand.execute(testDir)).rejects.toThrow('OpenSpec update failed for: Kiro');
+      } finally {
+        await unlock();
+      }
+      expect(consoleSpy).toHaveBeenCalledWith(expect.stringContaining('Updated: Claude Code'));
+      expect(consoleSpy).not.toHaveBeenCalledWith(expect.stringContaining('Restart your IDE'));
     });
   });
 
@@ -1847,94 +1832,11 @@ metadata:
     });
   });
 
-  describe('skill content validation', () => {
-    it('should generate valid YAML frontmatter in skill files', async () => {
-      // Set up a configured tool
-      const skillsDir = path.join(testDir, '.claude', 'skills');
-      await fs.mkdir(path.join(skillsDir, 'openspec-explore'), {
-        recursive: true,
-      });
-      await fs.writeFile(
-        path.join(skillsDir, 'openspec-explore', 'SKILL.md'),
-        'old'
-      );
-
-      await updateCommand.execute(testDir);
-
-      const skillContent = await fs.readFile(
-        path.join(skillsDir, 'openspec-explore', 'SKILL.md'),
-        'utf-8'
-      );
-
-      // Validate frontmatter structure
-      expect(skillContent).toMatch(/^---\n/);
-      expect(skillContent).toContain('name:');
-      expect(skillContent).toContain('description:');
-      expect(skillContent).toContain('license:');
-      expect(skillContent).toContain('compatibility:');
-      expect(skillContent).toContain('metadata:');
-      expect(skillContent).toContain('author:');
-      expect(skillContent).toContain('version:');
-      expect(skillContent).toMatch(/---\n\n/);
-    });
-
-    it('should include proper instructions in skill files', async () => {
-      // Set up a configured tool with apply-change skill (which is in core profile)
-      const skillsDir = path.join(testDir, '.claude', 'skills');
-      await fs.mkdir(path.join(skillsDir, 'openspec-apply-change'), {
-        recursive: true,
-      });
-      await fs.writeFile(
-        path.join(skillsDir, 'openspec-apply-change', 'SKILL.md'),
-        'old'
-      );
-
-      await updateCommand.execute(testDir);
-
-      const skillContent = await fs.readFile(
-        path.join(skillsDir, 'openspec-apply-change', 'SKILL.md'),
-        'utf-8'
-      );
-
-      // Apply skill should contain implementation instructions
-      expect(skillContent.toLowerCase()).toContain('task');
-    });
-  });
-
   describe('success output', () => {
-    it('should display success message with tool name', async () => {
-      // Set up a configured tool
-      const skillsDir = path.join(testDir, '.claude', 'skills');
-      await fs.mkdir(path.join(skillsDir, 'openspec-explore'), {
-        recursive: true,
-      });
-      await fs.writeFile(
-        path.join(skillsDir, 'openspec-explore', 'SKILL.md'),
-        'old'
-      );
-
-      const consoleSpy = vi.spyOn(console, 'log');
-
-      await updateCommand.execute(testDir);
-
-      // The success output uses "✓ Updated: <name>"
-      expect(consoleSpy).toHaveBeenCalledWith(
-        expect.stringContaining('Updated: Claude Code')
-      );
-
-      consoleSpy.mockRestore();
-    });
-
     it('should not suggest an IDE restart for CLI-only tools', async () => {
       // Set up a configured CLI tool
       const skillsDir = path.join(testDir, '.claude', 'skills');
-      await fs.mkdir(path.join(skillsDir, 'openspec-explore'), {
-        recursive: true,
-      });
-      await fs.writeFile(
-        path.join(skillsDir, 'openspec-explore', 'SKILL.md'),
-        'old'
-      );
+      await writeReleasedSkill(skillsDir, 'openspec-explore');
 
       const consoleSpy = vi.spyOn(console, 'log');
 
@@ -1947,25 +1849,50 @@ metadata:
       consoleSpy.mockRestore();
     });
 
-    it('should suggest an IDE restart for IDE-resident tools', async () => {
+    it('should suggest an IDE restart to refresh skills when an IDE tool is updated', async () => {
       const skillsDir = path.join(testDir, '.cursor', 'skills');
-      await fs.mkdir(path.join(skillsDir, 'openspec-explore'), {
-        recursive: true,
-      });
-      await fs.writeFile(
-        path.join(skillsDir, 'openspec-explore', 'SKILL.md'),
-        'old'
-      );
+      await writeReleasedSkill(skillsDir, 'openspec-explore');
 
       const consoleSpy = vi.spyOn(console, 'log');
 
       await updateCommand.execute(testDir);
 
       expect(consoleSpy).toHaveBeenCalledWith(
-        expect.stringContaining('Restart your IDE')
+        expect.stringContaining('Restart your IDE to refresh skills.')
       );
+      expect(await FileSystemUtils.directoryExists(
+        path.join(testDir, '.cursor', 'commands')
+      )).toBe(false);
+      // Cursor reads the one shared copy.
+      expect(await FileSystemUtils.fileExists(
+        path.join(testDir, '.agents', 'skills', 'openspec-explore', 'SKILL.md')
+      )).toBe(true);
+
+      consoleSpy.mockClear();
+      await updateCommand.execute(testDir);
+
+      expect(consoleSpy).toHaveBeenCalledWith(expect.stringContaining('up to date'));
+      expect(consoleSpy).not.toHaveBeenCalledWith(expect.stringContaining('Restart your IDE'));
 
       consoleSpy.mockRestore();
+    });
+
+    it('should suggest an IDE restart after a removal-only update', async () => {
+      await new InitCommand({ tools: 'cursor', force: true }).execute(testDir);
+      setMockConfig({ featureFlags: {}, profile: 'custom', workflows: [], delivery: 'both' });
+      const consoleSpy = vi.spyOn(console, 'log');
+
+      await updateCommand.execute(testDir);
+
+      expect(await FileSystemUtils.fileExists(
+        path.join(testDir, '.cursor', 'commands', 'opsx-explore.md')
+      )).toBe(false);
+      expect(await FileSystemUtils.fileExists(
+        path.join(testDir, '.cursor', 'skills', 'openspec-explore', 'SKILL.md')
+      )).toBe(false);
+      expect(consoleSpy).toHaveBeenCalledWith(
+        expect.stringContaining('Restart your IDE to refresh skills.')
+      );
     });
   });
 
@@ -2137,19 +2064,10 @@ Legacy content without generatedBy
     it('should detect update needed when version differs', async () => {
       // Set up a configured tool with old version
       const skillsDir = path.join(testDir, '.claude', 'skills');
-      await fs.mkdir(path.join(skillsDir, 'openspec-explore'), {
-        recursive: true,
-      });
+      const oldSkill = await writeReleasedSkill(skillsDir, 'openspec-explore');
       await fs.writeFile(
-        path.join(skillsDir, 'openspec-explore', 'SKILL.md'),
-        `---
-name: openspec-explore
-metadata:
-  generatedBy: "0.1.0"
----
-
-Old version content
-`
+        oldSkill,
+        (await fs.readFile(oldSkill, 'utf-8')).replace(/generatedBy:\s*"[^"]+"/, 'generatedBy: "0.1.0"')
       );
 
       const consoleSpy = vi.spyOn(console, 'log');
@@ -2164,16 +2082,10 @@ Old version content
       consoleSpy.mockRestore();
     });
 
-    it('should embed generatedBy in updated skill files', async () => {
-      // Set up a configured tool without generatedBy
+    it('should write updated skill files as the published text, with no generatedBy', async () => {
+      // Set up a configured tool with a skill an earlier release stamped
       const skillsDir = path.join(testDir, '.claude', 'skills');
-      await fs.mkdir(path.join(skillsDir, 'openspec-explore'), {
-        recursive: true,
-      });
-      await fs.writeFile(
-        path.join(skillsDir, 'openspec-explore', 'SKILL.md'),
-        'old content without version'
-      );
+      await writeReleasedSkill(skillsDir, 'openspec-explore');
 
       await updateCommand.execute(testDir);
 
@@ -2182,8 +2094,11 @@ Old version content
         'utf-8'
       );
 
-      // Should contain generatedBy field
-      expect(updatedContent).toMatch(/generatedBy:\s*["']\d+\.\d+\.\d+["']/);
+      // The same file the repository publishes in skills/, for every release.
+      expect(updatedContent).not.toContain('generatedBy');
+      expect(updatedContent).toBe(
+        await fs.readFile(path.join(process.cwd(), 'skills', 'openspec-explore', 'SKILL.md'), 'utf-8')
+      );
     });
   });
 
@@ -2228,13 +2143,7 @@ Content
     it('should not show --force hint when force is used', async () => {
       // Set up a configured tool
       const skillsDir = path.join(testDir, '.claude', 'skills');
-      await fs.mkdir(path.join(skillsDir, 'openspec-explore'), {
-        recursive: true,
-      });
-      await fs.writeFile(
-        path.join(skillsDir, 'openspec-explore', 'SKILL.md'),
-        'old content'
-      );
+      await writeReleasedSkill(skillsDir, 'openspec-explore');
 
       const consoleSpy = vi.spyOn(console, 'log');
 
@@ -2297,13 +2206,7 @@ metadata:
     it('should show version in success message', async () => {
       // Set up a configured tool
       const skillsDir = path.join(testDir, '.claude', 'skills');
-      await fs.mkdir(path.join(skillsDir, 'openspec-explore'), {
-        recursive: true,
-      });
-      await fs.writeFile(
-        path.join(skillsDir, 'openspec-explore', 'SKILL.md'),
-        'old'
-      );
+      await writeReleasedSkill(skillsDir, 'openspec-explore');
 
       const consoleSpy = vi.spyOn(console, 'log');
 
@@ -2323,13 +2226,9 @@ metadata:
       const initCommand = new InitCommand({ tools: 'claude,cursor', force: true });
       await initCommand.execute(testDir);
 
-      // Make Claude stale to force a version update.
-      const claudeSkillFile = path.join(testDir, '.claude', 'skills', 'openspec-explore', 'SKILL.md');
-      const claudeContent = await fs.readFile(claudeSkillFile, 'utf-8');
-      await fs.writeFile(
-        claudeSkillFile,
-        claudeContent.replace(/generatedBy:\s*["'][^"']+["']/, 'generatedBy: "0.1.0"')
-      );
+      // Make only Claude stale, through a file of its own: a command 1.x
+      // generated, left to remove. (Its skill is the shared copy Cursor reads too.)
+      await writeGeneratedCommand(testDir, 'claude', 'explore');
 
       const consoleSpy = vi.spyOn(console, 'log');
 
@@ -2355,16 +2254,35 @@ metadata:
   });
 
   describe('legacy cleanup', () => {
+    it('sets up every detected tool, with no picker, when it cleans up without asking', async () => {
+      // Untouched 0.23 Claude commands: update removes them without --force,
+      // so it must not let the user untick the tool that replaces them.
+      const fixtures = path.join(__dirname, '..', 'fixtures', 'released-output');
+      const commandsDir = path.join(testDir, '.claude', 'commands', 'openspec');
+      await fs.mkdir(commandsDir, { recursive: true });
+      for (const name of ['proposal', 'apply', 'archive']) {
+        await fs.copyFile(
+          path.join(fixtures, `v0.23.0-claude-command-${name}.md`),
+          path.join(commandsDir, `${name}.md`)
+        );
+      }
+      interactiveState.value = true;
+      searchableMultiSelectMock.mockResolvedValue([]);
+
+      await new UpdateCommand().execute(testDir);
+
+      expect(searchableMultiSelectMock).not.toHaveBeenCalled();
+      expect(confirmMock).not.toHaveBeenCalled();
+      expect(await FileSystemUtils.fileExists(
+        path.join(testDir, '.claude', 'skills', 'openspec-propose', 'SKILL.md')
+      )).toBe(true);
+      expect(await FileSystemUtils.directoryExists(commandsDir)).toBe(false);
+    });
+
     it('should detect and auto-cleanup legacy files with --force flag', async () => {
       // Set up a configured tool
       const skillsDir = path.join(testDir, '.claude', 'skills');
-      await fs.mkdir(path.join(skillsDir, 'openspec-explore'), {
-        recursive: true,
-      });
-      await fs.writeFile(
-        path.join(skillsDir, 'openspec-explore', 'SKILL.md'),
-        'old'
-      );
+      await writeReleasedSkill(skillsDir, 'openspec-explore');
 
       // Create legacy CLAUDE.md with OpenSpec markers
       const legacyContent = `${OPENSPEC_MARKERS.start}
@@ -2414,20 +2332,14 @@ ${OPENSPEC_MARKERS.end}
 
       const skillsDir = path.join(testDir, '.agents', 'skills');
       await markCodexTarget(skillsDir);
-      await fs.mkdir(path.join(skillsDir, 'openspec-explore'), {
-        recursive: true,
-      });
-      await fs.writeFile(
-        path.join(skillsDir, 'openspec-explore', 'SKILL.md'),
-        'old'
-      );
+      await writeReleasedSkill(skillsDir, 'openspec-explore');
 
       const promptDir = path.join(process.env.CODEX_HOME!, 'prompts');
       const managedPrompt = path.join(promptDir, 'opsx-explore.md');
       const legacyPrompt = path.join(promptDir, 'openspec-proposal.md');
       const unmanagedPrompt = path.join(promptDir, 'personal-notes.md');
       await fs.mkdir(promptDir, { recursive: true });
-      await fs.writeFile(managedPrompt, 'legacy explore prompt');
+      await fs.writeFile(managedPrompt, releasedCodexPrompt('opsx-explore.md'));
       await fs.writeFile(legacyPrompt, 'managed');
       await fs.writeFile(unmanagedPrompt, 'user');
 
@@ -2467,7 +2379,7 @@ ${OPENSPEC_MARKERS.end}
       const promptDir = path.join(process.env.CODEX_HOME!, 'prompts');
       const managedPrompt = path.join(promptDir, 'opsx-explore.md');
       await fs.mkdir(promptDir, { recursive: true });
-      await fs.writeFile(managedPrompt, 'legacy explore prompt');
+      await fs.writeFile(managedPrompt, releasedCodexPrompt('opsx-explore.md'));
 
       const forceUpdateCommand = new UpdateCommand({ force: true });
       await forceUpdateCommand.execute(testDir);
@@ -2497,7 +2409,7 @@ ${OPENSPEC_MARKERS.end}
       const promptDir = path.join(process.env.CODEX_HOME!, 'prompts');
       const managedPrompt = path.join(promptDir, promptName);
       await fs.mkdir(promptDir, { recursive: true });
-      await fs.writeFile(managedPrompt, 'legacy archive prompt');
+      await fs.writeFile(managedPrompt, releasedCodexPrompt(promptName));
 
       const forceUpdateCommand = new UpdateCommand({ force: true });
       await forceUpdateCommand.execute(testDir);
@@ -2526,7 +2438,7 @@ ${OPENSPEC_MARKERS.end}
       // workflows the upgrade installed.
       const promptDir = path.join(process.env.CODEX_HOME!, 'prompts');
       await fs.mkdir(promptDir, { recursive: true });
-      await fs.writeFile(path.join(promptDir, 'opsx-new.md'), 'legacy new prompt');
+      await fs.writeFile(path.join(promptDir, 'opsx-new.md'), releasedCodexPrompt('opsx-new.md'));
 
       const consoleSpy = vi.spyOn(console, 'log');
       const forceUpdateCommand = new UpdateCommand({ force: true });
@@ -2547,7 +2459,7 @@ ${OPENSPEC_MARKERS.end}
       expect(logCalls.some((entry) => entry.includes('Implement tasks'))).toBe(false);
     });
 
-    it('should print the hyphen getting-started menu when a legacy upgrade newly configures cursor', async () => {
+    it('should print the skill getting-started menu when a legacy upgrade newly configures cursor', async () => {
       setMockConfig({
         featureFlags: {},
         profile: 'core',
@@ -2556,7 +2468,7 @@ ${OPENSPEC_MARKERS.end}
 
       // A pre-opsx Cursor project: legacy .cursor/commands/openspec-*.md files
       // make the upgrade newly configure cursor, whose menu must name the
-      // commands its palette registers (/opsx-propose), not /opsx:propose.
+      // skills it installs (/openspec-propose), not any /opsx command.
       const legacyDir = path.join(testDir, '.cursor', 'commands');
       await fs.mkdir(legacyDir, { recursive: true });
       await fs.writeFile(path.join(legacyDir, 'openspec-proposal.md'), 'legacy proposal command');
@@ -2568,9 +2480,15 @@ ${OPENSPEC_MARKERS.end}
 
       const menuLines = logCalls.filter((entry) => entry.includes('Start a change'));
       expect(menuLines).toHaveLength(1);
-      expect(menuLines[0]).toContain('/opsx-propose');
-      expect(logCalls.some((entry) => entry.includes('/opsx:propose'))).toBe(false);
-      expect(logCalls.some((entry) => entry.includes('Restart your IDE'))).toBe(true);
+      expect(menuLines[0]).toContain('/openspec-propose');
+      expect(logCalls.some((entry) => /\/opsx[:-]/.test(entry))).toBe(false);
+      // The hint names what was generated, the same sentence init prints, rather
+      // than update's older generic "changes".
+      expect(
+        logCalls.some((entry) =>
+          entry.includes('Restart your IDE to refresh skills.')
+        )
+      ).toBe(true);
     });
 
     it('should preserve legacy Codex prompts when a configured Codex tool lacks the replacement workflow', async () => {
@@ -2582,13 +2500,12 @@ ${OPENSPEC_MARKERS.end}
 
       const skillsDir = path.join(testDir, '.agents', 'skills');
       await markCodexTarget(skillsDir);
-      await fs.mkdir(path.join(skillsDir, 'openspec-explore'), { recursive: true });
-      await fs.writeFile(path.join(skillsDir, 'openspec-explore', 'SKILL.md'), 'old');
+      await writeReleasedSkill(skillsDir, 'openspec-explore');
 
       const promptDir = path.join(process.env.CODEX_HOME!, 'prompts');
       const managedPrompt = path.join(promptDir, 'opsx-onboard.md');
       await fs.mkdir(promptDir, { recursive: true });
-      await fs.writeFile(managedPrompt, 'legacy onboard prompt');
+      await fs.writeFile(managedPrompt, releasedCodexPrompt('opsx-onboard.md'));
 
       const forceUpdateCommand = new UpdateCommand({ force: true });
       await forceUpdateCommand.execute(testDir);
@@ -2608,13 +2525,12 @@ ${OPENSPEC_MARKERS.end}
 
       const skillsDir = path.join(testDir, '.agents', 'skills');
       await markCodexTarget(skillsDir);
-      await fs.mkdir(path.join(skillsDir, 'openspec-explore'), { recursive: true });
-      await fs.writeFile(path.join(skillsDir, 'openspec-explore', 'SKILL.md'), 'old');
+      await writeReleasedSkill(skillsDir, 'openspec-explore');
 
       const promptDir = path.join(process.env.CODEX_HOME!, 'prompts');
       const managedPrompt = path.join(promptDir, 'opsx-update.md');
       await fs.mkdir(promptDir, { recursive: true });
-      await fs.writeFile(managedPrompt, 'prompt generated by OpenSpec v1.6.0');
+      await fs.writeFile(managedPrompt, releasedCodexPrompt('opsx-update.md'));
 
       const forceUpdateCommand = new UpdateCommand({ force: true });
       await forceUpdateCommand.execute(testDir);
@@ -2628,13 +2544,7 @@ ${OPENSPEC_MARKERS.end}
     it('should warn but continue with update when legacy files found in non-interactive mode', async () => {
       // Set up a configured tool
       const skillsDir = path.join(testDir, '.claude', 'skills');
-      await fs.mkdir(path.join(skillsDir, 'openspec-explore'), {
-        recursive: true,
-      });
-      await fs.writeFile(
-        path.join(skillsDir, 'openspec-explore', 'SKILL.md'),
-        'old'
-      );
+      await writeReleasedSkill(skillsDir, 'openspec-explore');
 
       // Create legacy CLAUDE.md with OpenSpec markers
       const legacyContent = `${OPENSPEC_MARKERS.start}
@@ -2675,20 +2585,15 @@ ${OPENSPEC_MARKERS.end}
     it('should cleanup legacy slash command directories with --force', async () => {
       // Set up a configured tool
       const skillsDir = path.join(testDir, '.claude', 'skills');
-      await fs.mkdir(path.join(skillsDir, 'openspec-explore'), {
-        recursive: true,
-      });
-      await fs.writeFile(
-        path.join(skillsDir, 'openspec-explore', 'SKILL.md'),
-        'old'
-      );
+      await writeReleasedSkill(skillsDir, 'openspec-explore');
 
-      // Create legacy slash command directory
+      // Create legacy slash command directory holding a command OpenSpec wrote.
+      // Only those files are removed; any other file here is the user's.
       const legacyCommandDir = path.join(testDir, '.claude', 'commands', 'openspec');
       await fs.mkdir(legacyCommandDir, { recursive: true });
       await fs.writeFile(
-        path.join(legacyCommandDir, 'old-command.md'),
-        'old command'
+        path.join(legacyCommandDir, 'proposal.md'),
+        '<!-- OPENSPEC:START -->\nold command\n<!-- OPENSPEC:END -->\n'
       );
 
       const consoleSpy = vi.spyOn(console, 'log');
@@ -2712,13 +2617,7 @@ ${OPENSPEC_MARKERS.end}
     it('should cleanup legacy openspec/AGENTS.md with --force', async () => {
       // Set up a configured tool
       const skillsDir = path.join(testDir, '.claude', 'skills');
-      await fs.mkdir(path.join(skillsDir, 'openspec-explore'), {
-        recursive: true,
-      });
-      await fs.writeFile(
-        path.join(skillsDir, 'openspec-explore', 'SKILL.md'),
-        'old'
-      );
+      await writeReleasedSkill(skillsDir, 'openspec-explore');
 
       // Create legacy openspec/AGENTS.md
       await fs.writeFile(
@@ -2749,13 +2648,7 @@ ${OPENSPEC_MARKERS.end}
     it('should not show legacy cleanup messages when no legacy files exist', async () => {
       // Set up a configured tool with no legacy files
       const skillsDir = path.join(testDir, '.claude', 'skills');
-      await fs.mkdir(path.join(skillsDir, 'openspec-explore'), {
-        recursive: true,
-      });
-      await fs.writeFile(
-        path.join(skillsDir, 'openspec-explore', 'SKILL.md'),
-        'old'
-      );
+      await writeReleasedSkill(skillsDir, 'openspec-explore');
 
       const consoleSpy = vi.spyOn(console, 'log');
 
@@ -2776,13 +2669,7 @@ ${OPENSPEC_MARKERS.end}
     it('should remove OpenSpec marker block from mixed content files', async () => {
       // Set up a configured tool
       const skillsDir = path.join(testDir, '.claude', 'skills');
-      await fs.mkdir(path.join(skillsDir, 'openspec-explore'), {
-        recursive: true,
-      });
-      await fs.writeFile(
-        path.join(skillsDir, 'openspec-explore', 'SKILL.md'),
-        'old'
-      );
+      await writeReleasedSkill(skillsDir, 'openspec-explore');
 
       // Create CLAUDE.md with mixed content (user content + OpenSpec markers)
       const mixedContent = `# My Project
@@ -2838,7 +2725,7 @@ More user content after markers.
       await fs.mkdir(legacyCommandDir, { recursive: true });
       await fs.writeFile(
         path.join(legacyCommandDir, 'proposal.md'),
-        'old command content'
+        '<!-- OPENSPEC:START -->\nold command content\n<!-- OPENSPEC:END -->\n'
       );
 
       const consoleSpy = vi.spyOn(console, 'log');
@@ -2863,13 +2750,14 @@ More user content after markers.
         expect.stringContaining('Getting started')
       );
       expect(consoleSpy).toHaveBeenCalledWith(
-        expect.stringContaining('/opsx:propose')
+        expect.stringContaining('/openspec-propose')
       );
       const gettingStartedCalls = consoleSpy.mock.calls
         .map((call) => call.map((arg) => String(arg)).join(' '))
         .join('\n');
-      expect(gettingStartedCalls).not.toContain('/opsx:new');
-      expect(gettingStartedCalls).not.toContain('/opsx:continue');
+      expect(gettingStartedCalls).not.toContain('/openspec-new-change');
+      expect(gettingStartedCalls).not.toContain('/openspec-continue-change');
+      expect(gettingStartedCalls).not.toContain('/opsx:');
       expect(gettingStartedCalls).not.toContain('Restart your IDE');
 
       // Skills should be created
@@ -2889,7 +2777,7 @@ More user content after markers.
       await fs.mkdir(path.join(testDir, '.claude', 'commands', 'openspec'), { recursive: true });
       await fs.writeFile(
         path.join(testDir, '.claude', 'commands', 'openspec', 'proposal.md'),
-        'content'
+        '<!-- OPENSPEC:START -->\ncontent\n<!-- OPENSPEC:END -->\n'
       );
 
       await fs.mkdir(path.join(testDir, '.cursor', 'commands'), { recursive: true });
@@ -2909,9 +2797,12 @@ More user content after markers.
         expect.stringContaining('Tools detected from legacy artifacts')
       );
 
-      // Both tools should have skills created
+      // Both tools have their skills: the one shared copy Cursor reads, and
+      // Claude's link to it. Both are listed as set up.
       const claudeSkillFile = path.join(testDir, '.claude', 'skills', 'openspec-explore', 'SKILL.md');
-      const cursorSkillFile = path.join(testDir, '.cursor', 'skills', 'openspec-explore', 'SKILL.md');
+      const cursorSkillFile = path.join(testDir, '.agents', 'skills', 'openspec-explore', 'SKILL.md');
+      // Only Claude has files of its own (its links); Cursor gets no commands.
+      expect(await fs.readFile(path.join(testDir, '.agents', 'skills', '.openspec-target'), 'utf-8')).toBe('claude own-files\ncursor\n');
 
       expect(await FileSystemUtils.fileExists(claudeSkillFile)).toBe(true);
       expect(await FileSystemUtils.fileExists(cursorSkillFile)).toBe(true);
@@ -2919,7 +2810,7 @@ More user content after markers.
       consoleSpy.mockRestore();
     });
 
-    it('arbitrates legacy Antigravity and Codex before writing the shared tree', async () => {
+    it('sets legacy Antigravity and Codex up in the one shared folder', async () => {
       const antigravityLegacy = path.join(
         testDir,
         '.agent',
@@ -2935,16 +2826,14 @@ More user content after markers.
       await new UpdateCommand({ force: true }).execute(testDir);
 
       const skillsDir = path.join(testDir, '.agents', 'skills');
-      expect(await fs.readFile(path.join(skillsDir, '.openspec-target'), 'utf-8')).toBe('codex\n');
+      expect(await fs.readFile(path.join(skillsDir, '.openspec-target'), 'utf-8')).toBe('antigravity\ncodex\n');
       const proposeSkill = await fs.readFile(
         path.join(skillsDir, 'openspec-propose', 'SKILL.md'),
         'utf-8'
       );
-      expect(proposeSkill).toContain('$openspec-apply-change');
-      expect(proposeSkill).toContain('/openspec-apply-change');
-      await expect(
-        fs.access(path.join(testDir, '.agents', 'workflows', 'opsx-propose.md'))
-      ).resolves.toBeUndefined();
+      expect(proposeSkill).toContain('ask me to apply it');
+      expect(proposeSkill).not.toMatch(/\$openspec-|\/openspec-/);
+      expect(await FileSystemUtils.directoryExists(path.join(testDir, '.agents', 'workflows'))).toBe(false);
     });
 
     it('should not upgrade legacy tools already configured', async () => {
@@ -2961,7 +2850,7 @@ More user content after markers.
       await fs.mkdir(legacyCommandDir, { recursive: true });
       await fs.writeFile(
         path.join(legacyCommandDir, 'proposal.md'),
-        'old command'
+        '<!-- OPENSPEC:START -->\nold command\n<!-- OPENSPEC:END -->\n'
       );
 
       const consoleSpy = vi.spyOn(console, 'log');
@@ -3005,7 +2894,7 @@ More user content after markers.
       await fs.mkdir(path.join(testDir, '.claude', 'commands', 'openspec'), { recursive: true });
       await fs.writeFile(
         path.join(testDir, '.claude', 'commands', 'openspec', 'proposal.md'),
-        'content'
+        '<!-- OPENSPEC:START -->\ncontent\n<!-- OPENSPEC:END -->\n'
       );
 
       await fs.mkdir(path.join(testDir, '.cursor', 'commands'), { recursive: true });
@@ -3025,8 +2914,8 @@ More user content after markers.
         expect.stringContaining('Tools detected from legacy artifacts')
       );
 
-      // Cursor skills should be created
-      const cursorSkillFile = path.join(testDir, '.cursor', 'skills', 'openspec-explore', 'SKILL.md');
+      // Cursor's skills are the one shared copy
+      const cursorSkillFile = path.join(testDir, '.agents', 'skills', 'openspec-explore', 'SKILL.md');
       expect(await FileSystemUtils.fileExists(cursorSkillFile)).toBe(true);
 
       // Should show "Getting started" for newly configured Cursor
@@ -3037,7 +2926,7 @@ More user content after markers.
       consoleSpy.mockRestore();
     });
 
-    it('should list the expanded commands a custom profile installs', async () => {
+    it('should list the skills a custom profile installs', async () => {
       setMockConfig({
         featureFlags: {},
         profile: 'custom',
@@ -3049,7 +2938,7 @@ More user content after markers.
       await fs.mkdir(legacyCommandDir, { recursive: true });
       await fs.writeFile(
         path.join(legacyCommandDir, 'proposal.md'),
-        'old command content'
+        '<!-- OPENSPEC:START -->\nold command content\n<!-- OPENSPEC:END -->\n'
       );
 
       const consoleSpy = vi.spyOn(console, 'log');
@@ -3059,9 +2948,10 @@ More user content after markers.
       const output = consoleSpy.mock.calls
         .map((call) => call.map((arg) => String(arg)).join(' '))
         .join('\n');
-      expect(output).toContain('/opsx:new');
-      expect(output).toContain('/opsx:continue');
-      expect(output).not.toContain('/opsx:propose');
+      expect(output).toContain('/openspec-new-change');
+      expect(output).toContain('/openspec-continue-change');
+      expect(output).not.toContain('/openspec-propose');
+      expect(output).not.toContain('/opsx:');
 
       consoleSpy.mockRestore();
     });
@@ -3096,7 +2986,7 @@ More user content after markers.
       await fs.mkdir(path.join(testDir, '.claude', 'commands', 'openspec'), { recursive: true });
       await fs.writeFile(
         path.join(testDir, '.claude', 'commands', 'openspec', 'proposal.md'),
-        'content'
+        '<!-- OPENSPEC:START -->\ncontent\n<!-- OPENSPEC:END -->\n'
       );
 
       // Create update command with force option
@@ -3123,25 +3013,6 @@ More user content after markers.
       expect(await FileSystemUtils.fileExists(nonCoreSkill)).toBe(false);
     });
 
-    it('should create commands when upgrading legacy tools', async () => {
-      // Create legacy command directory
-      await fs.mkdir(path.join(testDir, '.claude', 'commands', 'openspec'), { recursive: true });
-      await fs.writeFile(
-        path.join(testDir, '.claude', 'commands', 'openspec', 'proposal.md'),
-        'content'
-      );
-
-      // Create update command with force option
-      const forceUpdateCommand = new UpdateCommand({ force: true });
-      await forceUpdateCommand.execute(testDir);
-
-      // New opsx commands should be created
-      const commandsDir = path.join(testDir, '.claude', 'commands', 'opsx');
-      const exploreCmd = path.join(commandsDir, 'explore.md');
-      const exists = await FileSystemUtils.fileExists(exploreCmd);
-      expect(exists).toBe(true);
-    });
-
     it('should not inject non-profile workflows when upgrading legacy tools', async () => {
       setMockConfig({
         featureFlags: {},
@@ -3153,7 +3024,7 @@ More user content after markers.
       await fs.mkdir(path.join(testDir, '.claude', 'commands', 'openspec'), { recursive: true });
       await fs.writeFile(
         path.join(testDir, '.claude', 'commands', 'openspec', 'proposal.md'),
-        'content'
+        '<!-- OPENSPEC:START -->\ncontent\n<!-- OPENSPEC:END -->\n'
       );
 
       const forceUpdateCommand = new UpdateCommand({ force: true });
@@ -3167,17 +3038,41 @@ More user content after markers.
         path.join(skillsDir, 'openspec-propose', 'SKILL.md')
       )).toBe(false);
 
-      const commandsDir = path.join(testDir, '.claude', 'commands', 'opsx');
-      expect(await FileSystemUtils.fileExists(
-        path.join(commandsDir, 'explore.md')
-      )).toBe(true);
-      expect(await FileSystemUtils.fileExists(
-        path.join(commandsDir, 'propose.md')
+      expect(await FileSystemUtils.directoryExists(
+        path.join(testDir, '.claude', 'commands', 'opsx')
       )).toBe(false);
     });
   });
 
   describe('profile-aware updates', () => {
+    it('should prune EasyCode profile changes and its generated commands while preserving user files', async () => {
+      await new InitCommand({ tools: 'easycode', force: true }).execute(testDir);
+
+      // Commands 1.x generated for the core profile, beside the user's own.
+      const coreWorkflows = ['propose', 'explore', 'apply', 'update', 'sync', 'archive'];
+      for (const workflow of coreWorkflows) {
+        await writeGeneratedCommand(testDir, 'easycode', workflow, coreWorkflows);
+      }
+      const commandsDir = path.join(testDir, '.easycode', 'commands', 'opsx');
+      const skillsDir = path.join(testDir, '.easycode', 'skills');
+      const userCommand = path.join(commandsDir, 'personal.toml');
+      const userSkill = path.join(skillsDir, 'personal', 'SKILL.md');
+      await fs.writeFile(userCommand, 'prompt = "Keep my command"\n');
+      await fs.mkdir(path.dirname(userSkill), { recursive: true });
+      await fs.writeFile(userSkill, 'Keep my skill');
+
+      setMockConfig({ featureFlags: {}, profile: 'custom', delivery: 'skills', workflows: ['explore', 'new'] });
+      await updateCommand.execute(testDir);
+
+      expect(await fs.readdir(commandsDir)).toEqual(['personal.toml']);
+      for (const skillName of ['openspec-explore', 'openspec-new-change']) {
+        expect(await fs.readFile(path.join(testDir, '.agents', 'skills', skillName, 'SKILL.md'), 'utf-8')).toContain(`name: ${skillName}`);
+      }
+      expect(await FileSystemUtils.fileExists(path.join(skillsDir, 'openspec-propose', 'SKILL.md'))).toBe(false);
+      expect(await fs.readFile(userCommand, 'utf-8')).toBe('prompt = "Keep my command"\n');
+      expect(await fs.readFile(userSkill, 'utf-8')).toBe('Keep my skill');
+    });
+
     it('should generate only profile workflows when custom profile is set', async () => {
       // Set custom profile with only explore and new
       setMockConfig({
@@ -3189,8 +3084,7 @@ More user content after markers.
 
       // Set up a configured tool
       const skillsDir = path.join(testDir, '.claude', 'skills');
-      await fs.mkdir(path.join(skillsDir, 'openspec-explore'), { recursive: true });
-      await fs.writeFile(path.join(skillsDir, 'openspec-explore', 'SKILL.md'), 'old');
+      await writeReleasedSkill(skillsDir, 'openspec-explore');
 
       await updateCommand.execute(testDir);
 
@@ -3211,76 +3105,20 @@ More user content after markers.
       )).toBe(false);
     });
 
-    it.each(['skills', 'commands', 'both'] as const)(
-      'should repair an archive profile missing sync with %s delivery',
-      async (delivery) => {
-        setMockConfig({
-          featureFlags: {},
-          profile: 'custom',
-          delivery,
-          // 'verify' is part of the fork's CORE_WORKFLOWS; without it these
-          // fixtures report two missing core workflows instead of one.
-          workflows: ['propose', 'explore', 'apply', 'verify', 'archive'],
-        });
+    it('should repair an archive profile missing sync from a 1.x install', async () => {
+      const workflows = ['propose', 'explore', 'apply', 'archive'];
+      setMockConfig({ featureFlags: {}, profile: 'custom', delivery: 'both', workflows });
 
-        const archiveSkill = path.join(
-          testDir,
-          '.claude',
-          'skills',
-          'openspec-archive-change',
-          'SKILL.md'
-        );
-        const archiveCommand = path.join(
-          testDir,
-          '.claude',
-          'commands',
-          'opsx',
-          'archive.md'
-        );
-        if (delivery !== 'commands') {
-          await fs.mkdir(path.dirname(archiveSkill), { recursive: true });
-          await fs.writeFile(archiveSkill, 'old archive skill');
-        }
-        if (delivery !== 'skills') {
-          await fs.mkdir(path.dirname(archiveCommand), { recursive: true });
-          await fs.writeFile(archiveCommand, 'old archive command');
-        }
-
-        const consoleSpy = vi.spyOn(console, 'log');
-
-        await updateCommand.execute(testDir);
-
-        const calls = consoleSpy.mock.calls.map(call =>
-          call.map(arg => String(arg)).join(' ')
-        );
-        expect(calls.some(call =>
-          call.includes('Your custom profile is missing 1 core workflow: update')
-        )).toBe(true);
-        expect(calls.some(call =>
-          call.includes('openspec config profile core')
-        )).toBe(true);
-
-        expect(await FileSystemUtils.fileExists(
-          path.join(testDir, '.claude', 'skills', 'openspec-sync-specs', 'SKILL.md')
-        )).toBe(delivery !== 'commands');
-        expect(await FileSystemUtils.fileExists(
-          path.join(testDir, '.claude', 'commands', 'opsx', 'sync.md')
-        )).toBe(delivery !== 'skills');
-
-        consoleSpy.mockRestore();
-      }
-    );
-
-    it('should list a single missing core workflow when custom profile lacks only update', async () => {
-      setMockConfig({
-        featureFlags: {},
-        profile: 'custom',
-        delivery: 'both',
-        workflows: ['propose', 'explore', 'apply', 'verify', 'sync', 'archive'],
-      });
-
-      const initCommand = new InitCommand({ tools: 'claude', force: true });
-      await initCommand.execute(testDir);
+      const archiveSkill = path.join(
+        testDir,
+        '.claude',
+        'skills',
+        'openspec-archive-change',
+        'SKILL.md'
+      );
+      await fs.mkdir(path.dirname(archiveSkill), { recursive: true });
+      await fs.writeFile(archiveSkill, 'old archive skill');
+      const archiveCommand = await writeGeneratedCommand(testDir, 'claude', 'archive', workflows);
 
       const consoleSpy = vi.spyOn(console, 'log');
 
@@ -3293,8 +3131,17 @@ More user content after markers.
         call.includes('Your custom profile is missing 1 core workflow: update')
       )).toBe(true);
       expect(calls.some(call =>
-        call.includes('to add it, or')
+        call.includes('openspec config profile core')
       )).toBe(true);
+
+      // Sync is installed as a skill, never as a command.
+      expect(await FileSystemUtils.fileExists(
+        path.join(testDir, '.claude', 'skills', 'openspec-sync-specs', 'SKILL.md')
+      )).toBe(true);
+      expect(await FileSystemUtils.fileExists(
+        path.join(testDir, '.claude', 'commands', 'opsx', 'sync.md')
+      )).toBe(false);
+      expect(await FileSystemUtils.fileExists(archiveCommand)).toBe(false);
 
       consoleSpy.mockRestore();
     });
@@ -3324,151 +3171,114 @@ More user content after markers.
       consoleSpy.mockRestore();
     });
 
-    it('should respect skills-only delivery setting', async () => {
-      setMockConfig({
-        featureFlags: {},
-        profile: 'core',
-        delivery: 'skills',
-      });
+    it('should name the workflows the core profile leaves out (#1076)', async () => {
+      setMockConfig({ featureFlags: {}, profile: 'core', delivery: 'both' });
 
-      const skillsDir = path.join(testDir, '.claude', 'skills');
-      await fs.mkdir(path.join(skillsDir, 'openspec-explore'), { recursive: true });
-      await fs.writeFile(path.join(skillsDir, 'openspec-explore', 'SKILL.md'), 'old');
-
-      await updateCommand.execute(testDir);
-
-      // Skills should be created
-      expect(await FileSystemUtils.fileExists(
-        path.join(skillsDir, 'openspec-explore', 'SKILL.md')
-      )).toBe(true);
-
-      // Commands should NOT be created
-      const commandsDir = path.join(testDir, '.claude', 'commands', 'opsx');
-      expect(await FileSystemUtils.fileExists(
-        path.join(commandsDir, 'explore.md')
-      )).toBe(false);
-
-      // Skill content should reference skills, not commands that were never generated
-      const skillContent = await fs.readFile(
-        path.join(skillsDir, 'openspec-explore', 'SKILL.md'),
-        'utf-8'
-      );
-      expect(skillContent).not.toContain('/opsx:');
-      expect(skillContent).not.toContain('/opsx-');
-      expect(skillContent).toContain('/openspec-');
-
-      // update-change references several other workflows; a command missing
-      // from the reference map would leave a raw /opsx: reference behind
-      const updateSkillContent = await fs.readFile(
-        path.join(skillsDir, 'openspec-update-change', 'SKILL.md'),
-        'utf-8'
-      );
-      expect(updateSkillContent).not.toContain('/opsx:');
-      expect(updateSkillContent).not.toContain('/opsx-');
-      expect(updateSkillContent).toContain('/openspec-');
-    });
-
-    it('should respect commands-only delivery setting', async () => {
-      setMockConfig({
-        featureFlags: {},
-        profile: 'core',
-        delivery: 'commands',
-      });
-
-      const skillsDir = path.join(testDir, '.claude', 'skills');
-      await fs.mkdir(path.join(skillsDir, 'openspec-explore'), { recursive: true });
-      await fs.writeFile(path.join(skillsDir, 'openspec-explore', 'SKILL.md'), 'old');
-
-      await updateCommand.execute(testDir);
-
-      // Commands should be created
-      const commandsDir = path.join(testDir, '.claude', 'commands', 'opsx');
-      expect(await FileSystemUtils.fileExists(
-        path.join(commandsDir, 'explore.md')
-      )).toBe(true);
-
-      // Skills should be removed for commands-only delivery
-      expect(await FileSystemUtils.fileExists(
-        path.join(skillsDir, 'openspec-explore', 'SKILL.md')
-      )).toBe(false);
-    });
-
-    it('should be a no-op on second update run for commands-only delivery', async () => {
-      setMockConfig({
-        featureFlags: {},
-        profile: 'core',
-        delivery: 'commands',
-      });
-
-      const skillsDir = path.join(testDir, '.claude', 'skills');
-      await fs.mkdir(path.join(skillsDir, 'openspec-explore'), { recursive: true });
-      await fs.writeFile(path.join(skillsDir, 'openspec-explore', 'SKILL.md'), 'old');
-
-      // First run updates commands and removes skills
-      await updateCommand.execute(testDir);
+      const initCommand = new InitCommand({ tools: 'claude', force: true });
+      await initCommand.execute(testDir);
 
       const consoleSpy = vi.spyOn(console, 'log');
 
-      // Second run should report all tools up to date without updating
+      // The up-to-date path is where a user chasing a missing command lands:
+      // troubleshooting tells them to run `openspec update` first.
       await updateCommand.execute(testDir);
 
-      const logCalls = consoleSpy.mock.calls.flat().map(String);
-      expect(logCalls.some((entry) => entry.includes('up to date'))).toBe(true);
-      expect(logCalls.some((entry) => entry.includes('Updating 1 tool(s)'))).toBe(false);
+      const calls = consoleSpy.mock.calls.map(call =>
+        call.map(arg => String(arg)).join(' ')
+      );
+      const note = calls.find(call => call.includes('more workflows are available'));
+      expect(note).toBeTruthy();
+      for (const workflow of ['new', 'continue', 'ff', 'bulk-archive', 'verify', 'onboard']) {
+        expect(note).toContain(workflow);
+      }
 
       consoleSpy.mockRestore();
     });
 
-    it.each(['both', 'skills', 'commands'] as const)(
-      'should refresh Codex skills and not create global prompts when delivery=%s',
-      async (delivery) => {
-        setMockConfig({
-          featureFlags: {},
-          profile: 'core',
-          delivery,
-        });
-
-        const skillsDir = path.join(testDir, '.agents', 'skills');
-        await markCodexTarget(skillsDir);
-        await fs.mkdir(path.join(skillsDir, 'openspec-explore'), { recursive: true });
-        await fs.writeFile(path.join(skillsDir, 'openspec-explore', 'SKILL.md'), 'old');
-
-        await updateCommand.execute(testDir);
-
-        const skillFile = path.join(skillsDir, 'openspec-explore', 'SKILL.md');
-        expect(await FileSystemUtils.fileExists(skillFile)).toBe(true);
-        const skillContent = await fs.readFile(skillFile, 'utf-8');
-        expect(skillContent).toContain('name: openspec-explore');
-
-        const promptFile = path.join(process.env.CODEX_HOME!, 'prompts', 'opsx-explore.md');
-        expect(await FileSystemUtils.fileExists(promptFile)).toBe(false);
-      }
-    );
-
-    it('should report Codex command generation as skipped because it uses skills', async () => {
+    it('should not repeat the profile pointer when the missing-core note already gave it', async () => {
       setMockConfig({
         featureFlags: {},
-        profile: 'core',
+        profile: 'custom',
+        delivery: 'both',
+        workflows: ['propose', 'explore', 'apply', 'sync', 'archive'],
+      });
+
+      const initCommand = new InitCommand({ tools: 'claude', force: true });
+      await initCommand.execute(testDir);
+
+      const consoleSpy = vi.spyOn(console, 'log');
+
+      await updateCommand.execute(testDir);
+
+      const calls = consoleSpy.mock.calls.map(call =>
+        call.map(arg => String(arg)).join(' ')
+      );
+      expect(calls.some(call => call.includes('Your custom profile is missing'))).toBe(true);
+      expect(calls.some(call => call.includes('more workflows are available'))).toBe(false);
+
+      consoleSpy.mockRestore();
+    });
+
+    it('should not advertise missing workflows when the profile installs all of them', async () => {
+      setMockConfig({
+        featureFlags: {},
+        profile: 'custom',
+        delivery: 'both',
+        workflows: [...ALL_WORKFLOWS],
+      });
+
+      const initCommand = new InitCommand({ tools: 'claude', force: true });
+      await initCommand.execute(testDir);
+
+      const consoleSpy = vi.spyOn(console, 'log');
+
+      await updateCommand.execute(testDir);
+
+      const calls = consoleSpy.mock.calls.map(call =>
+        call.map(arg => String(arg)).join(' ')
+      );
+      expect(calls.some(call => call.includes('more workflows are available'))).toBe(false);
+      expect(calls.some(call => call.includes('more workflow is available'))).toBe(false);
+
+      consoleSpy.mockRestore();
+    });
+
+    it('should sync Grok Build from a custom profile to core without removing unrelated files', async () => {
+      setMockConfig({
+        featureFlags: {},
+        profile: 'custom',
+        workflows: ['explore', 'new'],
         delivery: 'both',
       });
+      await new InitCommand({ tools: 'grok', force: true }).execute(testDir);
 
-      const skillsDir = path.join(testDir, '.agents', 'skills');
-      await markCodexTarget(skillsDir);
-      await fs.mkdir(path.join(skillsDir, 'openspec-explore'), { recursive: true });
-      await fs.writeFile(path.join(skillsDir, 'openspec-explore', 'SKILL.md'), 'old');
+      const grokDir = path.join(testDir, '.grok');
+      const skillsDir = path.join(grokDir, 'skills');
+      const sharedDir = path.join(testDir, '.agents', 'skills');
+      const openspecSkills = async () =>
+        (await fs.readdir(sharedDir)).filter((name) => name === 'openspec' || name.startsWith('openspec-')).sort();
+      expect(await openspecSkills()).toEqual(['openspec', 'openspec-explore', 'openspec-new-change']);
+      const customSkill = path.join(skillsDir, 'openspec-custom', 'SKILL.md');
+      await fs.mkdir(path.dirname(customSkill), { recursive: true });
+      await fs.writeFile(customSkill, 'my custom skill');
+      await fs.writeFile(path.join(grokDir, 'notes.md'), 'my Grok notes');
 
-      const consoleSpy = vi.spyOn(console, 'log');
-
+      setMockConfig({ featureFlags: {}, profile: 'core', delivery: 'both' });
       await updateCommand.execute(testDir);
 
-      expect(consoleSpy).toHaveBeenCalledWith(
-        expect.stringContaining('Updated: Codex')
-      );
-      expect(consoleSpy).toHaveBeenCalledWith(
-        expect.stringContaining('Commands skipped for: codex (uses skills)')
-      );
-
-      consoleSpy.mockRestore();
+      expect(await openspecSkills()).toEqual([
+        'openspec',
+        'openspec-apply-change',
+        'openspec-archive-change',
+        'openspec-explore',
+        'openspec-propose',
+        'openspec-sync-specs',
+        'openspec-update-change',
+      ]);
+      expect((await fs.readdir(skillsDir)).sort()).toEqual([...(await openspecSkills()), 'openspec-custom'].sort());
+      expect(await fs.readFile(customSkill, 'utf-8')).toBe('my custom skill');
+      expect(await fs.readFile(path.join(grokDir, 'notes.md'), 'utf-8')).toBe('my Grok notes');
+      expect((await fs.readdir(grokDir)).sort()).toEqual(['notes.md', 'skills']);
     });
 
     it('should preserve managed global Codex prompts during non-interactive update without force', async () => {
@@ -3480,13 +3290,12 @@ More user content after markers.
 
       const skillsDir = path.join(testDir, '.agents', 'skills');
       await markCodexTarget(skillsDir);
-      await fs.mkdir(path.join(skillsDir, 'openspec-explore'), { recursive: true });
-      await fs.writeFile(path.join(skillsDir, 'openspec-explore', 'SKILL.md'), 'old');
+      await writeReleasedSkill(skillsDir, 'openspec-explore');
 
       const promptDir = path.join(process.env.CODEX_HOME!, 'prompts');
       const managedPrompt = path.join(promptDir, 'opsx-explore.md');
       await fs.mkdir(promptDir, { recursive: true });
-      await fs.writeFile(managedPrompt, 'legacy explore prompt');
+      await fs.writeFile(managedPrompt, releasedCodexPrompt('opsx-explore.md'));
 
       await updateCommand.execute(testDir);
 
@@ -3494,71 +3303,6 @@ More user content after markers.
       expect(await FileSystemUtils.fileExists(
         path.join(skillsDir, 'openspec-explore', 'SKILL.md')
       )).toBe(true);
-    });
-
-    it('should preserve global MiniMax Code skills in commands-only delivery', async () => {
-      setMockConfig({
-        featureFlags: {},
-        profile: 'core',
-        delivery: 'commands',
-      });
-
-      const skillFile = path.join(
-        testDir,
-        'home',
-        '.minimax',
-        'skills',
-        'openspec-explore',
-        'SKILL.md'
-      );
-      await fs.mkdir(path.dirname(skillFile), { recursive: true });
-      await fs.writeFile(skillFile, 'existing global skill');
-
-      const consoleSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
-      await updateCommand.execute(testDir);
-
-      expect(await fs.readFile(skillFile, 'utf-8')).toBe('existing global skill');
-      expect(await FileSystemUtils.directoryExists(path.join(testDir, '.minimax'))).toBe(false);
-      const output = consoleSpy.mock.calls.flat().join('\n');
-      expect(output).toContain('up to date');
-      expect(output).not.toContain('Updated: MiniMax Code');
-      consoleSpy.mockRestore();
-    });
-
-    it('should remove skills for configured tools without command adapters in commands-only delivery', async () => {
-      setMockConfig({
-        featureFlags: {},
-        profile: 'core',
-        delivery: 'commands',
-      });
-
-      const { AI_TOOLS } = await import('../../src/core/config.js');
-      const { resolveCommandSurfaceCapability } = await import('../../src/core/command-surface.js');
-      const adapterlessTool = AI_TOOLS.find((tool) =>
-        tool.skillsDir && resolveCommandSurfaceCapability(tool.value) === 'none'
-      );
-      expect(adapterlessTool).toBeDefined();
-      if (!adapterlessTool?.skillsDir) {
-        return;
-      }
-
-      const skillsDir = path.join(testDir, adapterlessTool.skillsDir, 'skills');
-      await fs.mkdir(path.join(skillsDir, 'openspec-explore'), { recursive: true });
-      await fs.writeFile(path.join(skillsDir, 'openspec-explore', 'SKILL.md'), 'old');
-
-      const consoleSpy = vi.spyOn(console, 'log');
-      await expect(updateCommand.execute(testDir)).resolves.toBeUndefined();
-
-      expect(await FileSystemUtils.fileExists(
-        path.join(skillsDir, 'openspec-explore', 'SKILL.md')
-      )).toBe(false);
-
-      // The tool now has zero OpenSpec artifacts; the removal must not be
-      // silent — update prints the same configuration correction init does.
-      const logCalls = consoleSpy.mock.calls.flat().map(String);
-      const correction = logCalls.find((entry) => entry.includes('No skills or commands remain'));
-      expect(correction).toBeTruthy();
-      expect(correction).toContain("openspec config set delivery both");
     });
 
     it('should apply config sync when templates are up to date', async () => {
@@ -3584,8 +3328,7 @@ content
       );
 
       const commandsDir = path.join(testDir, '.claude', 'commands', 'opsx');
-      await fs.mkdir(commandsDir, { recursive: true });
-      await fs.writeFile(path.join(commandsDir, 'explore.md'), 'old command');
+      await writeGeneratedCommand(testDir, 'claude', 'explore');
 
       await updateCommand.execute(testDir);
 
@@ -3595,40 +3338,8 @@ content
       )).toBe(false);
     });
 
-    it('should detect commands-only tool configuration', async () => {
-      setMockConfig({
-        featureFlags: {},
-        profile: 'core',
-        delivery: 'commands',
-      });
-
-      const commandsDir = path.join(testDir, '.claude', 'commands', 'opsx');
-      await fs.mkdir(commandsDir, { recursive: true });
-      await fs.writeFile(path.join(commandsDir, 'explore.md'), 'existing command');
-
-      const consoleSpy = vi.spyOn(console, 'log');
-
-      await updateCommand.execute(testDir);
-
-      // Should not short-circuit with "No configured tools found"
-      const calls = consoleSpy.mock.calls.map(call =>
-        call.map(arg => String(arg)).join(' ')
-      );
-      const hasNoConfiguredMessage = calls.some(call =>
-        call.includes('No configured tools found')
-      );
-      expect(hasNoConfiguredMessage).toBe(false);
-
-      // Commands should be updated/generated for the core profile
-      expect(await FileSystemUtils.fileExists(
-        path.join(commandsDir, 'propose.md')
-      )).toBe(true);
-
-      consoleSpy.mockRestore();
-    });
-
     it('should remove workflows outside profile during update sync', async () => {
-      // Set core profile (propose, explore, apply, verify, sync, archive)
+      // Set core profile (propose, explore, apply, sync, archive)
       setMockConfig({
         featureFlags: {},
         profile: 'core',
@@ -3637,15 +3348,11 @@ content
 
       // Set up tool with extra workflows beyond core profile
       const skillsDir = path.join(testDir, '.claude', 'skills');
-      await fs.mkdir(path.join(skillsDir, 'openspec-explore'), { recursive: true });
-      await fs.writeFile(path.join(skillsDir, 'openspec-explore', 'SKILL.md'), 'old');
+      await writeReleasedSkill(skillsDir, 'openspec-explore');
 
       // Add a non-core workflow
-      await fs.mkdir(path.join(skillsDir, 'openspec-new-change'), { recursive: true });
-      await fs.writeFile(path.join(skillsDir, 'openspec-new-change', 'SKILL.md'), 'old');
-      const extraCommandFile = path.join(testDir, '.claude', 'commands', 'opsx', 'new.md');
-      await fs.mkdir(path.dirname(extraCommandFile), { recursive: true });
-      await fs.writeFile(extraCommandFile, 'old');
+      await writeReleasedSkill(skillsDir, 'openspec-new-change');
+      const extraCommandFile = await writeGeneratedCommand(testDir, 'claude', 'new');
 
       const consoleSpy = vi.spyOn(console, 'log');
 
@@ -3657,14 +3364,14 @@ content
       )).toBe(false);
       expect(await FileSystemUtils.fileExists(extraCommandFile)).toBe(false);
 
-      // Should report deselected workflow cleanup.
+      // The generated command goes with every other generated command, and
+      // the removal is reported.
       const calls = consoleSpy.mock.calls.map(call =>
         call.map(arg => String(arg)).join(' ')
       );
-      const hasDeselectedRemovalNote = calls.some(call =>
-        call.includes('deselected workflows')
-      );
-      expect(hasDeselectedRemovalNote).toBe(true);
+      expect(calls.some(call =>
+        call.includes('Removed: 1 command file (OpenSpec 2.0 installs skills only)')
+      )).toBe(true);
 
       consoleSpy.mockRestore();
     });
@@ -3674,8 +3381,7 @@ content
     it('should detect new tool directories not currently configured', async () => {
       // Set up a configured Claude tool
       const claudeSkillsDir = path.join(testDir, '.claude', 'skills');
-      await fs.mkdir(path.join(claudeSkillsDir, 'openspec-explore'), { recursive: true });
-      await fs.writeFile(path.join(claudeSkillsDir, 'openspec-explore', 'SKILL.md'), 'old');
+      await writeReleasedSkill(claudeSkillsDir, 'openspec-explore');
 
       // Create a Cursor directory (not configured — no skills)
       await fs.mkdir(path.join(testDir, '.cursor'), { recursive: true });
@@ -3699,8 +3405,7 @@ content
     it('should consolidate multiple new tools into one message', async () => {
       // Set up a configured Claude tool
       const claudeSkillsDir = path.join(testDir, '.claude', 'skills');
-      await fs.mkdir(path.join(claudeSkillsDir, 'openspec-explore'), { recursive: true });
-      await fs.writeFile(path.join(claudeSkillsDir, 'openspec-explore', 'SKILL.md'), 'old');
+      await writeReleasedSkill(claudeSkillsDir, 'openspec-explore');
 
       // Create two unconfigured tool directories
       await fs.mkdir(path.join(testDir, '.github'), { recursive: true });
@@ -3734,8 +3439,7 @@ content
     it('should not show new tool message when no new tools detected', async () => {
       // Set up a configured tool (only Claude, no other tool directories)
       const skillsDir = path.join(testDir, '.claude', 'skills');
-      await fs.mkdir(path.join(skillsDir, 'openspec-explore'), { recursive: true });
-      await fs.writeFile(path.join(skillsDir, 'openspec-explore', 'SKILL.md'), 'old');
+      await writeReleasedSkill(skillsDir, 'openspec-explore');
 
       const consoleSpy = vi.spyOn(console, 'log');
 
@@ -3812,8 +3516,7 @@ content
   describe('tools output', () => {
     it('should list affected tools in output', async () => {
       const skillsDir = path.join(testDir, '.claude', 'skills');
-      await fs.mkdir(path.join(skillsDir, 'openspec-explore'), { recursive: true });
-      await fs.writeFile(path.join(skillsDir, 'openspec-explore', 'SKILL.md'), 'old');
+      await writeReleasedSkill(skillsDir, 'openspec-explore');
 
       const consoleSpy = vi.spyOn(console, 'log');
 

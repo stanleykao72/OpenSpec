@@ -1,6 +1,6 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { getSchemaDir, resolveSchema, listSchemasWithInfo } from './resolver.js';
+import { getSchemaDir, loadSchemaFromDir, listSchemasWithInfo } from './resolver.js';
 import { ArtifactGraph } from './graph.js';
 import { detectCompleted } from './state.js';
 import {
@@ -8,7 +8,13 @@ import {
   resolveArtifactOutputPath,
   resolveArtifactOutputs,
 } from './outputs.js';
-import { readChangeMetadata, resolveSchemaForChange } from '../../utils/change-metadata.js';
+import {
+  formatUnknownChangeMetadataKeysMessage,
+  loadChangePreset,
+  readChangeMetadata,
+  readUnknownChangeMetadataKeys,
+  resolveChangeSchema,
+} from '../../utils/change-metadata.js';
 import { FileSystemUtils } from '../../utils/file-system.js';
 import {
   buildActionContext,
@@ -18,10 +24,11 @@ import {
   type PlanningHomeSummary,
 } from '../change-status-policy.js';
 import { readProjectConfig, validateConfigRules, type ProjectConfig } from '../project-config.js';
-import { getLoadedPlugins } from '../plugin/context.js';
-import { getChangesDir } from '../../utils/change-utils.js';
 import type { ReferenceIndexEntry } from '../references.js';
 import type { PlanningHome } from '../planning-home.js';
+import type { Preset } from '../presets/preset.js';
+import { loadLinkedPresets } from '../presets/project.js';
+import { combineSettings } from '../presets/settings.js';
 import type { ChangeMetadata } from '../change-metadata/index.js';
 import type { Artifact, CompletedSet } from './types.js';
 
@@ -51,6 +58,10 @@ export interface ChangeContext {
   completed: CompletedSet;
   /** Schema name being used */
   schemaName: string;
+  /** Folder of the schema being used. Schemas in different places can share a name. */
+  schemaDir: string;
+  /** The preset this change uses, if any */
+  preset?: Preset;
   /** Change name */
   changeName: string;
   /** Path to the change directory */
@@ -61,6 +72,8 @@ export interface ChangeContext {
   planningHome?: PlanningHome;
   /** Parsed change metadata, when present */
   metadata?: ChangeMetadata;
+  /** Non-fatal metadata diagnostics for text and JSON command surfaces */
+  warnings?: string[];
   /**
    * Artifact IDs counted as complete only because the change declares
    * skip_specs, not because their files exist. Kept separate so status can
@@ -86,6 +99,8 @@ export interface ArtifactInstructions {
   artifactId: string;
   /** Schema name */
   schemaName: string;
+  /** Name of the preset this change uses, if any */
+  preset?: string;
   /** Full path to change directory */
   changeDir: string;
   /** Resolved planning home for this change */
@@ -116,6 +131,8 @@ export interface ArtifactInstructions {
   skipped?: boolean;
   /** Present only when skipped: tells the consumer not to create the artifact */
   warning?: string;
+  /** Non-fatal metadata diagnostics */
+  warnings?: string[];
 }
 
 /**
@@ -170,6 +187,8 @@ export interface ChangeStatus {
   changeName: string;
   /** Schema name */
   schemaName: string;
+  /** Name of the preset this change uses, if any */
+  preset?: string;
   /** Planning home facts (generated skills derive the archive dir
    * from planningHome.changesDir - a published agent contract). */
   planningHome?: PlanningHomeSummary;
@@ -189,6 +208,8 @@ export interface ChangeStatus {
   applyRequires: string[];
   /** Status of each artifact */
   artifacts: ArtifactStatus[];
+  /** Non-fatal metadata diagnostics */
+  warnings?: string[];
 }
 
 export interface ArtifactPathSummary {
@@ -198,46 +219,20 @@ export interface ArtifactPathSummary {
 }
 
 /**
- * Determines whether a schema `template` value is a reference to a template file
- * (e.g. "proposal.md", "specs/spec.md") rather than inline template content.
- *
- * Schemas may define `template` either as a filename resolved under the schema's
- * `templates/` directory, or as inline content (a YAML literal block). A filename
- * is a single-line string shaped like a relative path with an extension; anything
- * multi-line or not path-shaped (e.g. starting with "## ") is treated as inline.
- */
-function isTemplateFileReference(template: string): boolean {
-  if (template.includes('\n')) {
-    return false;
-  }
-  return /^[\w.\-/]+\.[A-Za-z0-9]+$/.test(template.trim());
-}
-
-/**
- * Loads a template from a schema's templates directory, or returns inline content.
- *
- * The schema `template` field supports two forms:
- * 1. A filename (e.g. "proposal.md") resolved under `schemas/<name>/templates/`.
- * 2. Inline template content (a YAML literal block), returned as-is.
+ * Loads a template from a schema's templates directory.
  *
  * @param schemaName - Schema name (e.g., "spec-driven")
- * @param templatePath - Template filename or inline template content
+ * @param templatePath - Relative path within the templates directory (e.g., "proposal.md")
  * @param projectRoot - Optional project root for project-local schema resolution
  * @returns The template content
- * @throws TemplateLoadError if a referenced template file cannot be loaded
+ * @throws TemplateLoadError if the template cannot be loaded
  */
 export function loadTemplate(
   schemaName: string,
   templatePath: string,
   projectRoot?: string
 ): string {
-  // Inline template content (multi-line or not filename-shaped) is used verbatim.
-  if (!isTemplateFileReference(templatePath)) {
-    return templatePath;
-  }
-
-  const loadedPlugins = projectRoot ? getLoadedPlugins(projectRoot) : undefined;
-  const schemaDir = getSchemaDir(schemaName, projectRoot, loadedPlugins);
+  const schemaDir = getSchemaDir(schemaName, projectRoot);
   if (!schemaDir) {
     throw new TemplateLoadError(
       `Schema '${schemaName}' not found`,
@@ -245,6 +240,11 @@ export function loadTemplate(
     );
   }
 
+  return loadTemplateFromDir(schemaDir, templatePath);
+}
+
+/** Loads a template from the templates directory of the schema in `schemaDir`. */
+function loadTemplateFromDir(schemaDir: string, templatePath: string): string {
   const templatesDir = path.join(schemaDir, 'templates');
   const templatePathOnDisk = path.join(templatesDir, templatePath);
 
@@ -282,8 +282,9 @@ export function loadTemplate(
  *
  * Schema resolution order:
  * 1. Explicit schemaName parameter (if provided)
- * 2. Schema from .openspec.yaml metadata (if exists in change directory)
- * 3. Default 'spec-driven'
+ * 2. Schema of the preset in .openspec.yaml metadata (if it names one)
+ * 3. Schema from .openspec.yaml metadata (if exists in change directory)
+ * 4. Default 'spec-driven'
  *
  * @param projectRoot - Project root directory
  * @param changeName - Change name
@@ -297,18 +298,22 @@ export function loadChangeContext(
   options: LoadChangeContextOptions = {}
 ): ChangeContext {
   const changeDir = FileSystemUtils.canonicalizeExistingPath(
-    options.changeDir ?? path.join(getChangesDir(projectRoot), changeName)
+    options.changeDir ?? path.join(projectRoot, 'openspec', 'changes', changeName)
   );
 
-  // Resolve schema: explicit > metadata > default
+  const preset = loadChangePreset(changeDir, projectRoot); // First, for its clearer errors.
   const metadata = readChangeMetadata(changeDir, projectRoot) ?? undefined;
-  const resolvedSchemaName = resolveSchemaForChange(changeDir, schemaName, projectRoot, {
+  const unknownMetadataKeys = readUnknownChangeMetadataKeys(changeDir);
+  const warnings =
+    unknownMetadataKeys.length > 0
+      ? [formatUnknownChangeMetadataKeysMessage(unknownMetadataKeys)]
+      : [];
+  const schema = resolveChangeSchema(changeDir, schemaName, projectRoot, {
     metadata: metadata ?? null,
     projectConfig: options.projectConfig,
   });
 
-  const schema = resolveSchema(resolvedSchemaName, projectRoot);
-  const graph = ArtifactGraph.fromSchema(schema);
+  const graph = ArtifactGraph.fromSchema(loadSchemaFromDir(schema.dir));
   const completed = detectCompleted(graph, changeDir);
 
   // A change that declares skip_specs has no spec deltas by design, so
@@ -328,12 +333,15 @@ export function loadChangeContext(
   return {
     graph,
     completed,
-    schemaName: resolvedSchemaName,
+    schemaName: schema.name,
+    schemaDir: schema.dir,
+    ...(preset ? { preset } : {}),
     changeName,
     changeDir,
     projectRoot,
     ...(options.planningHome ? { planningHome: options.planningHome } : {}),
     ...(metadata ? { metadata } : {}),
+    ...(warnings.length > 0 ? { warnings } : {}),
     ...(skippedArtifacts.size > 0 ? { skippedArtifacts } : {}),
   };
 }
@@ -370,7 +378,7 @@ export function generateInstructions(
     throw new Error(`Artifact '${artifactId}' not found in schema '${context.schemaName}'`);
   }
 
-  const templateContent = loadTemplate(context.schemaName, artifact.template, context.projectRoot);
+  const templateContent = loadTemplateFromDir(context.schemaDir, artifact.template);
   const dependencies = getDependencyInfo(artifact, context.graph, context.completed, context.skippedArtifacts);
   const unlocks = getUnlockedArtifacts(context.graph, artifactId);
 
@@ -390,29 +398,35 @@ export function generateInstructions(
   // Validate rules artifact IDs if config has rules (only once per session).
   // The rules map is global while each change can use a different schema, so a
   // key is only "unknown" when it matches no artifact in ANY available schema.
+  const ruleWarnings: string[] = [];
   if (projectConfig?.rules) {
-    const loadedPlugins = effectiveProjectRoot
-      ? getLoadedPlugins(effectiveProjectRoot)
-      : undefined;
-    const validArtifactIds = new Set(
-      listSchemasWithInfo(effectiveProjectRoot ?? undefined, loadedPlugins).flatMap((s) => s.artifacts)
-    );
-    const warnings = validateConfigRules(projectConfig.rules, validArtifactIds);
+    const presets = effectiveProjectRoot ? loadLinkedPresets(effectiveProjectRoot) : [];
+    const validArtifactIds = new Set([
+      ...listSchemasWithInfo(effectiveProjectRoot ?? undefined).flatMap((s) => s.artifacts),
+      ...presets.flatMap(presetArtifactIds),
+    ]);
+    ruleWarnings.push(...validateConfigRules(projectConfig.rules, validArtifactIds));
+  }
+  // A preset's rules are only for its own schema.
+  const { preset } = context;
+  if (preset?.settings.rules) {
+    ruleWarnings.push(...findUnknownPresetRules(preset));
+  }
 
-    // Show each unique warning only once per session
-    for (const warning of warnings) {
-      if (!shownWarnings.has(warning)) {
-        console.warn(warning);
-        shownWarnings.add(warning);
-      }
+  // Show each unique warning only once per session
+  for (const warning of ruleWarnings) {
+    if (!shownWarnings.has(warning)) {
+      console.warn(warning);
+      shownWarnings.add(warning);
     }
   }
 
   // Extract context and rules as separate fields (not prepended to template)
-  const configContext = projectConfig?.context?.trim() || undefined;
+  const settings = combineSettings(preset, projectConfig);
+  const configContext = settings?.context?.trim() || undefined;
   const rulesForArtifact =
-    projectConfig?.rules && Object.hasOwn(projectConfig.rules, artifactId)
-      ? projectConfig.rules[artifactId]
+    settings?.rules && Object.hasOwn(settings.rules, artifactId)
+      ? settings.rules[artifactId]
       : undefined;
   const configRules = rulesForArtifact && rulesForArtifact.length > 0 ? rulesForArtifact : undefined;
 
@@ -420,6 +434,7 @@ export function generateInstructions(
     changeName: context.changeName,
     artifactId: artifact.id,
     schemaName: context.schemaName,
+    ...(context.preset ? { preset: context.preset.name } : {}),
     changeDir: context.changeDir,
     planningHome: summarizePlanningHome(context.planningHome),
     outputPath: artifact.generates,
@@ -430,6 +445,7 @@ export function generateInstructions(
     context: configContext,
     rules: configRules,
     ...(options.references !== undefined ? { references: options.references } : {}),
+    ...(context.warnings ? { warnings: context.warnings } : {}),
     ...(context.skippedArtifacts?.has(artifact.id)
       ? { skipped: true, warning: SKIP_SPECS_INSTRUCTIONS_WARNING }
       : {}),
@@ -437,6 +453,23 @@ export function generateInstructions(
     dependencies,
     unlocks,
   };
+}
+
+/** The IDs of the artifacts in a preset's schema. */
+function presetArtifactIds(preset: Preset): string[] {
+  return loadSchemaFromDir(preset.schema.dir).artifacts.map((artifact) => artifact.id);
+}
+
+/** One warning for each artifact ID in a preset's rules that its schema doesn't have. */
+function findUnknownPresetRules(preset: Preset): string[] {
+  const artifactIds = presetArtifactIds(preset);
+  return Object.keys(preset.settings.rules ?? {})
+    .filter((id) => !artifactIds.includes(id))
+    .map(
+      (id) =>
+        `Preset '${preset.name}': Unknown artifact ID in rules: "${id}". ` +
+        `The preset's schema, ${preset.schema.name}, has: ${artifactIds.join(', ')}`
+    );
 }
 
 /**
@@ -487,10 +520,10 @@ function getUnlockedArtifacts(graph: ArtifactGraph, artifactId: string): string[
  */
 export function formatChangeStatus(
   context: ChangeContext,
-  options: { storeId?: string } = {}
+  options: { storeId?: string; implementationRoot?: string } = {}
 ): ChangeStatus {
   // Load schema to get apply phase configuration
-  const schema = resolveSchema(context.schemaName, context.projectRoot);
+  const schema = loadSchemaFromDir(context.schemaDir);
   const applyRequires = schema.apply?.requires ?? schema.artifacts.map(a => a.id);
 
   const artifacts = context.graph.getAllArtifacts();
@@ -551,6 +584,7 @@ export function formatChangeStatus(
   return {
     changeName: context.changeName,
     schemaName: context.schemaName,
+    ...(context.preset ? { preset: context.preset.name } : {}),
     planningHome: summarizePlanningHome(context.planningHome),
     changeRoot: context.changeDir,
     artifactPaths,
@@ -566,7 +600,18 @@ export function formatChangeStatus(
     actionContext: buildActionContext({
       projectRoot: context.projectRoot,
       artifactIds,
+      ...(options.storeId
+        ? {
+            store: {
+              id: options.storeId,
+              ...(options.implementationRoot
+                ? { implementationRoot: options.implementationRoot }
+                : {}),
+            },
+          }
+        : {}),
     }),
     artifacts: artifactStatuses,
+    ...(context.warnings ? { warnings: context.warnings } : {}),
   };
 }

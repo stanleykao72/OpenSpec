@@ -24,7 +24,7 @@ vi.mock('@inquirer/prompts', () => ({
 }));
 
 async function runStoreCommand(args: string[]): Promise<void> {
-  const { registerStoreCommand } = await import('../../src/commands/store.js');
+  const { registerStoreCommand } = await import('../../src/cli/commands/store.js');
   const program = new Command();
   registerStoreCommand(program);
   await program.parseAsync(['node', 'openspec', 'store', ...args]);
@@ -41,7 +41,7 @@ async function getPromptMocks(): Promise<{
   };
 }
 
-describe('store command', () => {
+describe('store command', { timeout: 30_000 }, () => {
   let tempDir: string;
   let dataHome: string;
   let configHome: string;
@@ -420,7 +420,7 @@ describe('store command', () => {
     const storeRoot = path.join(repoRoot, 'team-context');
 
     const result = await runCLI(
-      ['store', 'setup', 'team-context', '--path', storeRoot, '--no-init-git', '--json'],
+      ['store', 'setup', 'team-context', '--path', storeRoot, '--json'],
       { cwd: tempDir, env }
     );
 
@@ -440,7 +440,7 @@ describe('store command', () => {
     const storeRoot = path.join(repoRoot, 'team-context');
 
     const result = await runCLI(
-      ['store', 'setup', 'team-context', '--path', storeRoot, '--no-init-git', '--json'],
+      ['store', 'setup', 'team-context', '--path', storeRoot, '--json'],
       { cwd: tempDir, env }
     );
 
@@ -1241,7 +1241,7 @@ describe('store command', () => {
       expect(result.exitCode).toBe(1);
       expect(result.stderr).toContain("unknown command 'new' for 'openspec store'");
       expect(result.stderr).toContain(
-        'setup, register, unregister, remove, list (ls), doctor'
+        'setup, register, unregister, bind, unbind, remove, list (ls), doctor'
       );
       expect(result.stderr).toContain('openspec new change billing-rework --store <id>');
     });

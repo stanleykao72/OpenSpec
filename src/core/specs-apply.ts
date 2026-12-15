@@ -9,12 +9,15 @@ import { promises as fs } from 'fs';
 import { randomUUID } from 'crypto';
 import path from 'path';
 import chalk from 'chalk';
-import { getChangesDir } from '../utils/change-utils.js';
 import {
   extractRequirementsSection,
-  findMissingCurrentScenarios,
+  diffScenarioNames,
+  describeScenarioBalance,
+  describeUnappliedContent,
   foldRequirementName,
+  isUnrecognizedDeltaSection,
   parseDeltaSpec,
+  findFrontmatterEnd,
   normalizeRequirementName,
   type RequirementBlock,
   type RequirementsSectionParts,
@@ -24,10 +27,13 @@ import { buildCodeFenceMask } from './parsers/code-fence.js';
 import { MarkdownParser } from './parsers/markdown-parser.js';
 import {
   MIN_PURPOSE_LENGTH,
+  PURPOSE_PLACEHOLDER_PREFIX,
+  PURPOSE_PLACEHOLDER_SUFFIX,
 } from './validation/constants.js';
 import { discoverSpecFiles } from '../utils/spec-discovery.js';
 import { FileSystemUtils } from '../utils/file-system.js';
-import { formatLocalDate } from '../utils/date.js';
+import { assertSpecFileWithin } from '../utils/spec-path-containment.js';
+import { matchLineEnding } from '../utils/line-endings.js';
 
 // -----------------------------------------------------------------------------
 // Types
@@ -55,7 +61,11 @@ function isLexicallyWithin(allowedDirectory: string, targetPath: string): boolea
   );
 }
 
-function resolveTrustedSpecPath(specsRoot: string, specPath: string): {
+function resolveTrustedSpecPath(
+  specsRoot: string,
+  specPath: string,
+  projectRoot?: string
+): {
   root: string;
   file: string;
 } {
@@ -65,7 +75,7 @@ function resolveTrustedSpecPath(specsRoot: string, specPath: string): {
 
   try {
     // Preserve spec.md links that remain inside the overall specs tree.
-    FileSystemUtils.assertPathWithin(specsRoot, specPath);
+    assertSpecFileWithin(specsRoot, specPath);
     const root = FileSystemUtils.canonicalizeExistingPath(specsRoot);
     return {
       root,
@@ -78,8 +88,19 @@ function resolveTrustedSpecPath(specsRoot: string, specPath: string): {
     // Freeze their canonical location as the trust root so later swaps are
     // rejected while a nested spec.md link still cannot escape.
     const root = FileSystemUtils.canonicalizeExistingPath(path.dirname(specPath));
+    // An external capability link is deliberate and supported (see
+    // assertDiscoveredSpecPath), so it is not refused here. What was wrong is
+    // that the write was silent: the CLI reported the in-project path while
+    // writing somewhere else entirely, so a link swapped underneath a repo
+    // left nothing on screen to notice. Name the real destination instead.
+    if (projectRoot && !isLexicallyWithin(FileSystemUtils.canonicalizeExistingPath(projectRoot), root)) {
+      process.emitWarning(
+        `Capability '${path.basename(path.dirname(specPath))}' links outside the project; writing to ${root}`,
+        'OpenSpecExternalSpecWrite'
+      );
+    }
     const file = path.join(root, path.basename(specPath));
-    FileSystemUtils.assertPathWithin(root, file);
+    assertSpecFileWithin(root, file);
     return { root, file };
   }
 }
@@ -88,7 +109,7 @@ function assertTrustedSpecPath(root: string, specPath: string): void {
   if (FileSystemUtils.canonicalizeExistingPath(root) !== path.resolve(root)) {
     throw new Error(`Path is outside the allowed directory: ${specPath}`);
   }
-  FileSystemUtils.assertPathWithin(root, specPath);
+  assertSpecFileWithin(root, specPath);
 }
 
 // -----------------------------------------------------------------------------
@@ -110,7 +131,14 @@ export async function findSpecUpdates(changeDir: string, mainSpecsDir: string): 
   for (const { id, specFile } of discovered) {
     const targetFile = path.join(mainSpecsDir, ...id.split('/'), 'spec.md');
     const source = resolveTrustedSpecPath(changeSpecsDir, specFile);
-    const target = resolveTrustedSpecPath(mainSpecsDir, targetFile);
+    // Main specs always live at `<project root>/openspec/specs`, so the
+    // project root is the grandparent - a linked capability directory may not
+    // leave it.
+    const target = resolveTrustedSpecPath(
+      mainSpecsDir,
+      targetFile,
+      path.dirname(path.dirname(mainSpecsDir))
+    );
 
     // Check if target exists
     let exists = false;
@@ -137,11 +165,15 @@ export async function findSpecUpdates(changeDir: string, mainSpecsDir: string): 
 /**
  * Build an updated spec by applying delta operations.
  * Returns the rebuilt content and counts of operations.
+ *
+ * The deterministic spec merge is in maintenance mode. Preserve compatibility
+ * and fix correctness issues; don't add merge features. See
+ * https://github.com/Fission-AI/OpenSpec/issues/2033.
  */
 export async function buildUpdatedSpec(
   update: SpecUpdate,
   changeName: string,
-  options: { silent?: boolean; archivedOn?: string } = {}
+  options: { silent?: boolean } = {}
 ): Promise<{
   rebuilt: string;
   counts: { added: number; modified: number; removed: number; renamed: number };
@@ -193,11 +225,57 @@ export async function buildUpdatedSpec(
   // Read change spec content (delta-format expected)
   assertTrustedSpecPath(update.sourceRoot, update.source);
   const changeContent = await fs.readFile(update.source, 'utf-8');
-  const archivedOn = options.archivedOn ?? archiveDateStamp();
 
   // Parse deltas from the change spec file
   const plan = parseDeltaSpec(changeContent);
   const specName = update.id;
+
+  // A FROM:/TO: line that never formed a pair means the RENAMED section does not
+  // say what the author meant. Refuse rather than apply the pairing the reader
+  // happened to form: with interleaved lines that pairing renames a requirement
+  // the delta never named, under a name written for a different one.
+  if (plan.unpairedRenames.length > 0) {
+    const first = plan.unpairedRenames[0];
+    const missing = first.side === 'FROM' ? 'TO' : 'FROM';
+    throw new Error(
+      `${specName} validation failed - RENAMED entry on line ${first.line} has no matching ${missing}: ` +
+        `for header "### Requirement: ${first.name}". ` +
+        `Write each rename as a FROM: line followed immediately by its TO: line.`
+    );
+  }
+
+  // A well-formed requirement written outside every delta section is not
+  // applied. Say so here as well as in validate: archive is the last point at
+  // which the author can still notice, and the block reads exactly like one
+  // that would have applied. Under an unrecognized `## ... Requirements`
+  // header it was meant as a delta operation, so refuse rather than drop it -
+  // the same verdict validate gives (#2195).
+  const misplaced = plan.orphanedRequirements.find((o) => isUnrecognizedDeltaSection(o.section));
+  if (misplaced) {
+    throw new Error(
+      `${specName} validation failed - requirement "${misplaced.name}" (line ${misplaced.line}) is under ` +
+        `"## ${misplaced.section}", which is not a delta section, so it would not be applied. ` +
+        `Move it under ADDED/MODIFIED/REMOVED/RENAMED Requirements.`
+    );
+  }
+  for (const orphan of plan.orphanedRequirements) {
+    const where = orphan.section
+      ? `under "## ${orphan.section}"`
+      : 'above the first "## " section';
+    warn(
+      `${specName} - requirement "${orphan.name}" (line ${orphan.line}) is ${where}, ` +
+        `which is not a delta section, so it was not applied. ` +
+        `Move it under ADDED/MODIFIED/REMOVED/RENAMED Requirements.`
+    );
+  }
+
+  // Archive carries requirement blocks only; name any other text it leaves behind.
+  if (plan.hasFrontmatter) {
+    warn(`${specName} - frontmatter (line 1) is not carried into the main spec. It stays with the change.`);
+  }
+  for (const lost of plan.unappliedContent) {
+    warn(`${specName} - ${describeUnappliedContent(lost)} (line ${lost.line}) is not carried into the main spec.`);
+  }
 
   // Pre-validate duplicates within sections
   const addedNames = new Set<string>();
@@ -325,7 +403,11 @@ export async function buildUpdatedSpec(
         );
       }
     }
-  } catch {
+  } catch (error) {
+    // An unreadable target is not a new spec. Preserve the filesystem error
+    // for callers, rather than synthesizing a baseline or a missing-target finding.
+    const code = (error as NodeJS.ErrnoException)?.code;
+    if (code !== 'ENOENT' && code !== 'ENOTDIR') throw error;
     // Target spec does not exist; MODIFIED and RENAMED are not allowed for new specs
     // REMOVED will be ignored with a warning since there's nothing to remove
     if (plan.modified.length > 0 || plan.renamed.length > 0) {
@@ -340,16 +422,12 @@ export async function buildUpdatedSpec(
       );
     }
     isNewSpec = true;
-    // Upstream's Purpose carry-over is judged on the frontmatter-free skeleton
-    // (the readability checks parse markdown structure); the fork's frontmatter
-    // is added afterwards so both features hold at once.
-    const baseSkeleton = buildSpecSkeleton(specName, changeName, deltaPurpose);
-    const overview = deltaPurpose ? readableOverview(baseSkeleton, specName) : null;
-    let carriedPurpose = deltaPurpose;
+    targetContent = buildSpecSkeleton(specName, changeName, deltaPurpose);
+    const overview = deltaPurpose ? readableOverview(targetContent, specName) : null;
     if (deltaPurpose && !overview) {
       // Keep the placeholder rather than turning this into a failure: these
       // deltas archived cleanly before the Purpose carry-over existed.
-      carriedPurpose = undefined;
+      targetContent = buildSpecSkeleton(specName, changeName);
       warn(
         `${specName} - delta Purpose ignored (it would leave the new spec unreadable); wrote the placeholder Purpose instead.`
       );
@@ -362,10 +440,6 @@ export async function buildUpdatedSpec(
           `openspec validate --strict reports it as too brief.`
       );
     }
-    targetContent = buildSpecSkeleton(specName, changeName, carriedPurpose, {
-      archivedOn,
-      deltaContent: changeContent,
-    });
   }
 
   const structureIssues = findMainSpecStructureIssues(targetContent);
@@ -416,6 +490,17 @@ export async function buildUpdatedSpec(
     }
     if (nameToBlock.has(to)) {
       throw new Error(`${specName} RENAMED failed for header "### Requirement: ${r.to}" - target already exists`);
+    }
+    // A target that differs from another requirement only in case or interior
+    // whitespace would leave two copies of one requirement. The source itself
+    // is exempt, so a case-only rename of a requirement stays allowed.
+    const targetNearMiss = [...nameToBlock.keys()].find(
+      (k) => k !== from && foldRequirementName(k) === foldRequirementName(to)
+    );
+    if (targetNearMiss !== undefined) {
+      throw new Error(
+        `${specName} RENAMED failed for header "### Requirement: ${r.to}" - "### Requirement: ${nameToBlock.get(targetNearMiss)!.name}" already exists and differs only in case or spacing; choose a distinct name`
+      );
     }
     const block = nameToBlock.get(from)!;
     const newHeader = `### Requirement: ${to}`;
@@ -480,10 +565,10 @@ export async function buildUpdatedSpec(
         `${specName} MODIFIED failed for header "### Requirement: ${mod.name}" - header mismatch in content`
       );
     }
-    const missingScenarios = findMissingCurrentScenarios(currentBlock, mod);
-    if (missingScenarios.length > 0) {
+    const scenarioDiff = diffScenarioNames(currentBlock, mod);
+    if (scenarioDiff.missing.length > 0) {
       throw new Error(
-        `${specName} MODIFIED failed for header "### Requirement: ${mod.name}" - current spec contains scenario(s) not present in the modified block: ${missingScenarios.map(name => `"${name}"`).join(', ')}. Refresh the change spec before archiving to avoid dropping scenarios.`
+        `${specName} MODIFIED failed for header "### Requirement: ${mod.name}" - current spec contains scenario(s) not present in the modified block: ${scenarioDiff.missing.map(name => `"${name}"`).join(', ')}. ${describeScenarioBalance(scenarioDiff)} Refresh the change spec before archiving to avoid dropping scenarios.`
       );
     }
     // Identical content means the modification was already synced to the
@@ -509,6 +594,17 @@ export async function buildUpdatedSpec(
         continue;
       }
       throw new Error(`${specName} ADDED failed for header "### Requirement: ${add.name}" - already exists`);
+    }
+    // A name that differs from an existing requirement only in case or
+    // interior whitespace is that requirement written again: adding it would
+    // leave two contradicting copies in the spec. Like the exact check above,
+    // this compares against the spec as it stands after the earlier operations,
+    // so a variant of a requirement this delta removed or renamed away is fine.
+    const nearMiss = [...nameToBlock.keys()].find((k) => foldRequirementName(k) === foldRequirementName(key));
+    if (nearMiss !== undefined) {
+      throw new Error(
+        `${specName} ADDED failed for header "### Requirement: ${add.name}" - "### Requirement: ${nameToBlock.get(nearMiss)!.name}" already exists and differs only in case or spacing; use MODIFIED with that exact header to change it, or choose a distinct name`
+      );
     }
     nameToBlock.set(key, add);
     addedApplied++;
@@ -570,15 +666,12 @@ export async function buildUpdatedSpec(
   // glued the heading to the Purpose paragraph and the first requirement, so
   // every archive rewrote a well-formatted spec into that shape. Separate
   // non-empty slices with one blank line instead.
-  const assembled = [parts.before.trimEnd(), parts.headerLine, reqBody, parts.after.trim()]
-    .filter((s) => s !== '')
-    .join('\n\n')
-    .replace(/\n{3,}/g, '\n\n')
-    .trimEnd() + '\n';
-
-  // Record this change in the spec's frontmatter `sources:` list. No-op when the
-  // spec has no frontmatter or no `sources:` key, and idempotent on re-archive.
-  const rebuilt = appendArchiveSource(assembled, changeName, archivedOn);
+  const rebuilt =
+    collapseBlankRunsOutsideFences(
+      [parts.before.trimEnd(), parts.headerLine, reqBody, parts.after.trim()]
+        .filter((s) => s !== '')
+        .join('\n\n')
+    ).trimEnd() + '\n';
 
   return {
     rebuilt,
@@ -628,6 +721,106 @@ function firstForeignTail(raw: string): { heading: string; raw: string } | undef
 }
 
 /**
+ * The column a line's content starts at, tabs expanded to a four-column stop.
+ * `prefix` is the text that precedes the content: a line's indentation, or a
+ * list item's indentation together with its marker.
+ */
+function contentColumn(prefix: string): number {
+  let column = 0;
+  for (const char of prefix) column += char === '\t' ? 4 - (column % 4) : 1;
+  return column;
+}
+
+/**
+ * The opening of a CommonMark HTML block of kinds 1-6: `<script>`, `<pre>`,
+ * `<style>` or `<textarea>`; a comment, processing instruction, declaration or
+ * CDATA section; or a block-level tag such as `<div>` or `<details>`.
+ */
+const OPENS_HTML_BLOCK =
+  /^<(?:(?:script|pre|style|textarea)(?:[ \t>]|$)|!--|\?|![a-z]|!\[CDATA\[|\/?(?:address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|dd|details|dialog|dir|div|dl|dt|fieldset|figcaption|figure|footer|form|frame|frameset|h[1-6]|head|header|hr|html|iframe|legend|li|link|main|menu|menuitem|nav|noframes|ol|optgroup|option|p|param|search|section|summary|table|tbody|td|tfoot|th|thead|title|tr|track|ul)(?:[ \t>]|\/>|$))/i;
+
+/** A complete open or closing tag alone on its line: CommonMark's kind 7 HTML block. */
+const HTML_TAG_ALONE =
+  /^(?:<[A-Za-z][A-Za-z0-9-]*(?:\s+[A-Za-z_:][\w.:-]*(?:\s*=\s*(?:[^\s"'=<>`]+|'[^']*'|"[^"]*"))?)*\s*\/?>|<\/[A-Za-z][A-Za-z0-9-]*\s*>)\s*$/;
+
+/**
+ * Whether a line may be raw HTML the audit has to name. A tag alone on its line
+ * counts wherever it sits: it is a block of its own unless a paragraph happens
+ * to be open above it, and refusing costs a reword where guessing wrong deletes
+ * the author's content. Any other line starting with `<`, such as `<args> are
+ * passed on`, can only be text (#2211).
+ */
+function mayBeRawHtml(line: string): boolean {
+  const text = line.trim();
+  return OPENS_HTML_BLOCK.test(text) || HTML_TAG_ALONE.test(text);
+}
+
+/**
+ * A line that opens a block of its own: a blockquote, a thematic break, a list
+ * item, a table row, or raw HTML. CommonMark lets each of these interrupt a
+ * paragraph, so one written flush against a bullet starts something new rather
+ * than continuing it - and the audit has to name it rather than let it be
+ * deleted with the file. Headings interrupt too and are checked separately,
+ * since they are refused however they are indented.
+ */
+function interruptsParagraph(line: string): boolean {
+  return (
+    /^ {0,3}(?:>|(?:[-*_][ \t]*){3,}$|(?:[-*+]|\d{1,9}[.)])(?:[ \t]|$)|\|)/.test(line) ||
+    (/^ {0,3}</.test(line) && mayBeRawHtml(line))
+  );
+}
+
+/**
+ * A list item, spelled the way CommonMark spells one, with its marker and the
+ * space after it captured so a caller can measure the item's content column.
+ *
+ * Every marker, and only those. `+` is a list marker like `-` and `*`: a spec
+ * bulleted that way validates like any other, and naming only two of the three
+ * made every one of its scenario bullets unaccounted content, so such a
+ * capability could not be retired at all.
+ *
+ * The nine-digit cap is the other half of "only those": CommonMark stops an
+ * ordered marker at nine digits, so `1234567890.` opens a paragraph, not a
+ * list. It changes no verdict here, because a line this pattern rejects is
+ * weighed by the same rules either way; it is here so the audit and
+ * interruptsParagraph cannot disagree about what a marker is. A line one of
+ * them calls a bullet and the other does not is read as both at once, and that
+ * disagreement is what a shared definition removes.
+ *
+ * Content after the marker is not required, so an empty `- ` still reads as
+ * the bullet it is rather than falling through to the leftovers. The captured
+ * group is the indent plus the marker plus its trailing space, which is the
+ * item's content column.
+ */
+const LIST_ITEM = /^(\s*(?:[-*+]|\d{1,9}[.)])\s+)/;
+
+/**
+ * Drop up to `columns` visual columns of leading whitespace, so a line inside a
+ * list item is classified by what it is *within* that item. A `## Retention`
+ * indented under `100. Step` is a heading; measured against the file's left
+ * margin instead, it reads as five spaces of nothing and was absorbed as
+ * continuation. A tab straddling the boundary is consumed whole, which can only
+ * make a line look more like a construct - the direction that refuses.
+ */
+function dropIndent(line: string, columns: number): string {
+  let column = 0;
+  let index = 0;
+  while (index < line.length && column < columns) {
+    const char = line[index];
+    if (char === ' ') column += 1;
+    else if (char === '\t') column += 4 - (column % 4);
+    else break;
+    index++;
+  }
+  return line.slice(index);
+}
+
+/** A heading in any form a spec can write one, ATX or raw HTML. */
+function isHeadingLine(line: string): boolean {
+  return /^ {0,3}#{1,6}(?:[ \t]|$)/.test(line) || /^\s*<h[1-6]\b/i.test(line);
+}
+
+/**
  * The non-blank lines of a spec that are not part of what a retirement is able
  * to name: the title, the `## Purpose` section, the `## Requirements` header,
  * and each requirement block's own header, statement and scenario bullets.
@@ -641,15 +834,7 @@ function contentTheMergeCannotName(parts: RequirementsSectionParts): string[] {
 
   // Above the requirements section: the title and the Purpose section are
   // expected; anything else is authored content the deletion would take.
-  // A leading frontmatter block IS content the merge can name: `buildSpecSkeleton`
-  // writes it and `appendArchiveSource` maintains its `sources:` list. Leaving it
-  // in would report every fork-authored spec as unaccounted-for and refuse every
-  // retirement. An unterminated block still parses as ordinary content, so the
-  // conservative "refuse rather than delete" default is unchanged.
-  const beforeWithoutFrontmatter = parseLeadingFrontmatter(
-    parts.before.replace(/^\uFEFF/, '')
-  ).body;
-  const beforeLines = beforeWithoutFrontmatter.replace(/\r\n?/g, '\n').split('\n');
+  const beforeLines = parts.before.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n').split('\n');
   const beforeMask = buildCodeFenceMask(beforeLines);
   let inPurpose = false;
   let titleSeen = false;
@@ -721,35 +906,101 @@ function contentTheMergeCannotName(parts: RequirementsSectionParts): string[] {
     // operational note below the last scenario be deleted unmentioned.
     let inScenarioBullets = false;
     let bulletsSeen = false;
+    // The content column of the list item the previous line opened or
+    // continued, or null when the last line was not part of one. A line
+    // indented to that column continues the item it sits under (#1780) - a
+    // repository that wraps its prose at a column limit writes most scenario
+    // bullets over two lines, and counting the second line as loose content
+    // made every such capability unretirable. Reset by a blank line, so an
+    // indented note written below the scenarios is still the author's own.
+    let listContentIndent: number | null = null;
+    // Whether the bullet's paragraph is still open, so a line that does not
+    // indent can still be continuing it. Closed by anything that ends a
+    // paragraph: a blank line, a fence, a heading, or a block of its own.
+    let paragraphOpen = false;
     for (let index = 0; index < lines.length; index++) {
       const line = lines[index];
       if (!line.trim()) {
         // Only a blank that follows actual bullets closes the run, so a blank
         // between a scenario header and its first bullet is not a boundary.
         if (bulletsSeen) inScenarioBullets = false;
+        listContentIndent = null;
+        paragraphOpen = false;
         continue;
       }
       if (index === 0) continue; // the `### Requirement:` header itself
+      const indent = contentColumn(/^[ \t]*/.exec(line)![0]);
+      // Indented to the item's content column: inside the item, whatever it
+      // holds - a nested list, a table, an indented quote.
+      const insideItem = listContentIndent !== null && indent >= listContentIndent;
+      // Every syntax test below reads the line as the item sees it. A wide
+      // marker (`100. `) pushes its content past the three columns Markdown
+      // constructs are allowed, so measuring from the file's left margin missed
+      // headings and block starts written inside such an item.
+      const withinItem = insideItem ? dropIndent(line, listContentIndent!) : line;
+      // Not indented at all, but continuing the bullet's own paragraph inside a
+      // scenario's unbroken bullet run - how a hand-wrapped bullet is usually
+      // written. Absorbing it widens nothing: a sibling bullet in that same
+      // position is already read as the scenario's own, and a lazy line is part
+      // of the bullet above it where a sibling is merely next to it. Outside
+      // the run the indent is required, so a note bulleted below the scenarios
+      // and its own wrapped lines stay the author's.
+      const lazilyContinuesBullet =
+        paragraphOpen && inScenarioBullets && !interruptsParagraph(withinItem);
+      // A heading is a heading wherever it sits, so neither form absorbs one:
+      // `firstForeignTail` names the ATX spelling and the `before` pass names
+      // the raw HTML, and indenting a section under a bullet must not smuggle
+      // it past the audit.
+      const continuesListItem = (insideItem || lazilyContinuesBullet) && !isHeadingLine(withinItem);
       // Fenced lines render as a code block inside the requirement, so they are
       // its own content however they are spelled - a `### Requirement:` in an
       // example is not a heading to any reader. Flagging them made a spec that
       // merely documents a command unretirable.
-      if (mask[index]) continue;
+      if (mask[index]) {
+        // A fence that starts left of the item's content column has ended it,
+        // and a fence ends the paragraph wherever it sits - so what follows is
+        // not a lazy continuation of anything.
+        if (!insideItem) listContentIndent = null;
+        paragraphOpen = false;
+        continue;
+      }
+      // Checked ahead of the continuation branch: a setext underline turns the
+      // line above it into a heading, and indenting the pair under a bullet
+      // must not absorb them any more than an indented `#` line is absorbed.
       if (
         index > 1 &&
-        /^ {0,3}(?:=+|-+)\s*$/.test(line) &&
+        /^ {0,3}(?:=+|-+)\s*$/.test(withinItem) &&
         lines[index - 1].trim()
       ) {
         leftovers.push(lines[index - 1].trim());
+        listContentIndent = null;
+        paragraphOpen = false;
         continue;
       }
+      // A continuation of the list item above: indented to its content column
+      // with no blank line between. Whatever the item is, this line is part of
+      // it - accounted for when the item was, and already reported when it was
+      // not, so nothing is deleted unmentioned either way.
+      if (continuesListItem) {
+        // An indented nested list or quote is still inside the item, but it
+        // ended the bullet's paragraph - so a later unindented line is not
+        // continuing that paragraph either.
+        paragraphOpen = !interruptsParagraph(withinItem);
+        continue;
+      }
+      // Any other line closes the item; a bullet opens the next one. The
+      // content column is the marker's own indent plus the marker itself, so a
+      // nested list and its own wrapped lines stay inside the item too.
+      const bullet = line.match(LIST_ITEM);
+      listContentIndent = bullet ? contentColumn(bullet[1]) : null;
+      paragraphOpen = bullet !== null;
       if (/^ {0,3}####\s+Scenario:/i.test(line)) {
         seenScenario = true;
         inScenarioBullets = true;
         bulletsSeen = false;
         continue;
       }
-      if (/^\s*(?:[-*]|\d+[.)])\s/.test(line)) {
+      if (bullet) {
         if (inScenarioBullets) {
           bulletsSeen = true;
           continue;
@@ -761,12 +1012,50 @@ function contentTheMergeCannotName(parts: RequirementsSectionParts): string[] {
         continue;
       }
       // Free prose above the first scenario is the requirement statement.
-      if (!seenScenario && !/^\s*[|<]/.test(line)) continue;
+      if (!seenScenario && !/^\s*\|/.test(line) && !mayBeRawHtml(line)) continue;
       leftovers.push(line.trim());
     }
   }
 
   return [...new Set(leftovers)];
+}
+
+/**
+ * Collapse runs of blank lines to a single blank line - everywhere except
+ * inside a fenced code block.
+ *
+ * The normalisation exists to tidy the seams between the slices this function
+ * rejoins. Applying it to the whole document also rewrote the inside of fenced
+ * code blocks, so a requirement documenting a sample with two consecutive blank
+ * lines had that sample silently edited on every archive. That matters for
+ * whitespace-significant content, and every other structural pass in this
+ * module is already fence-aware via `buildCodeFenceMask`.
+ *
+ * Only a truly empty line counts as blank, exactly as the `/\n{3,}/` it
+ * replaces did: a line of spaces was never collapsed and still is not.
+ */
+function collapseBlankRunsOutsideFences(content: string): string {
+  const lines = content.split('\n');
+  const mask = buildCodeFenceMask(lines);
+  const kept: string[] = [];
+  let blankRun = 0;
+  for (let index = 0; index < lines.length; index++) {
+    const line = lines[index];
+    if (mask[index]) {
+      blankRun = 0;
+      kept.push(line);
+      continue;
+    }
+    if (line === '') {
+      blankRun++;
+      if (blankRun > 1) continue;
+      kept.push(line);
+      continue;
+    }
+    blankRun = 0;
+    kept.push(line);
+  }
+  return kept.join('\n');
 }
 
 function normalizeBlockRaw(raw: string): string {
@@ -956,7 +1245,7 @@ async function isInsideRealDir(realPath: string, dir: string): Promise<boolean> 
  * needs fd-relative syscalls Node does not expose, and it requires local write
  * access to `openspec/specs` during an archive.
  */
-async function pruneEmptyDirs(startDir: string, boundaryDir: string): Promise<void> {
+export async function pruneEmptyDirs(startDir: string, boundaryDir: string): Promise<void> {
   let boundary: string;
   try {
     boundary = await fs.realpath(boundaryDir);
@@ -1006,15 +1295,47 @@ export async function writeUpdatedSpec(
   } = {}
 ): Promise<void> {
   assertTrustedSpecPath(update.targetRoot, update.target);
+  // Pin what the assertion just checked. A capability's spec.md may be a link
+  // to the file the project keeps elsewhere, so the write follows a link by
+  // design - and resolving it once, here, is what keeps that from becoming a
+  // redirect: a link repointed after this line, including from inside
+  // `beforeMutate`, cannot send the write to a file nothing verified. The
+  // bytes still land in the same place a path-based write would have put them,
+  // which keeps the in-place semantics below intact.
+  const verifiedTarget = FileSystemUtils.canonicalizeExistingPath(update.target);
 
   // Create target directory if needed
   const targetDir = path.dirname(update.target);
   await fs.mkdir(targetDir, { recursive: true });
+
+  // The parsers normalize CRLF to LF on read, so `rebuilt` is always LF. Write
+  // it back with the convention the file already used, or a Windows checkout
+  // (core.autocrlf=true) sees every line of the spec change when one
+  // requirement moved. A spec that does not exist yet stays LF.
+  // Only a missing file means "no convention to match". Swallowing every error
+  // would read an existing but unreadable spec as absent and rewrite it as LF.
+  const previous = await fs.readFile(verifiedTarget, 'utf-8').catch((error) => {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+    throw error;
+  });
+  const toWrite = previous === undefined ? rebuilt : matchLineEnding(rebuilt, previous);
+
   await options.beforeMutate?.();
+  // `beforeMutate` awaits arbitrary work, so it is the widest gap between the
+  // check above and the write below. Re-check there, and refuse unless the
+  // target still resolves to the very file that was verified: pinning a
+  // pathname is not enough on its own, because the pinned path can itself be
+  // replaced by a link to somewhere else.
+  assertTrustedSpecPath(update.targetRoot, update.target);
+  if (FileSystemUtils.canonicalizeExistingPath(update.target) !== verifiedTarget) {
+    throw new Error(
+      `Spec target for '${update.id}' changed before it could be written: ${update.target}`
+    );
+  }
   // Preserve the established in-place write semantics: symlink referents,
   // hard-linked specs, ACLs, extended attributes, and filesystems without hard
   // links must continue to behave as they did before capability retirement.
-  await fs.writeFile(update.target, rebuilt);
+  await fs.writeFile(verifiedTarget, toWrite);
   if (options.silent) return;
 
   const specName = update.id;
@@ -1028,99 +1349,34 @@ export async function writeUpdatedSpec(
 /** Blank out `<!-- ... -->` spans, preserving line count so indices stay aligned. */
 function maskHtmlComments(content: string): string {
   const blank = (text: string) => text.replace(/[^\n]/g, ' ');
-  // `--!>` is a comment terminator as well as `-->`.
-  const masked = content.replace(/<!--[\s\S]*?--!?>/g, blank);
-  // A comment that is never closed runs to end of file, so everything after it
-  // is commented out too. Without this an unterminated `<!--` above a
-  // `## Purpose` left the commented-out header looking real (#1413).
-  const unterminated = masked.indexOf('<!--');
-  if (unterminated === -1) return masked;
-  return masked.slice(0, unterminated) + blank(masked.slice(unterminated));
-}
-
-/**
- * Today's date as YYYY-MM-DD in the process's local time zone — the same date the archive
- * directory name uses (`formatLocalDate` in archive.ts). It used to be the UTC date, so an
- * archive run in the first hours of the local day (UTC+8: before 08:00) stamped `sources:`
- * with the previous day while the directory carried today's date.
- */
-export function archiveDateStamp(now: Date = new Date()): string {
-  return formatLocalDate(now);
-}
-
-/** A parsed leading `---` frontmatter block, if the document has one. */
-interface FrontmatterParts {
-  /** Frontmatter body lines, without the delimiters. Empty when absent. */
-  lines: string[];
-  /** Everything after the closing delimiter. Whole document when absent. */
-  body: string;
-  present: boolean;
-}
-
-export function parseLeadingFrontmatter(content: string): FrontmatterParts {
-  const normalized = content.replace(/\r\n?/g, '\n');
-  if (!normalized.startsWith('---\n')) {
-    return { lines: [], body: content, present: false };
-  }
-  const end = normalized.indexOf('\n---\n', 3);
-  if (end === -1) {
-    // Unterminated block — treat as ordinary content rather than guessing.
-    return { lines: [], body: content, present: false };
-  }
-  return {
-    lines: normalized.slice(4, end).split('\n'),
-    body: normalized.slice(end + 5),
-    present: true,
-  };
-}
-
-/** The `sources:` entry an archived change contributes to a capability spec. */
-export function archiveSourceEntry(changeName: string, archivedOn: string): string {
-  return `${changeName} (archived ${archivedOn})`;
-}
-
-/**
- * Append this change to the spec's frontmatter `sources:` list.
- *
- * Deliberately conservative and convention-agnostic:
- * - no leading frontmatter, or no `sources:` key → returns the input unchanged,
- *   byte for byte. Projects that do not use frontmatter see no difference.
- * - the entry is already present → unchanged, so re-running archive after a
- *   partial failure cannot duplicate it.
- *
- * Edited line-wise rather than round-tripped through the YAML serialiser: a
- * round-trip would reformat unrelated keys in every spec it touches.
- */
-export function appendArchiveSource(
-  content: string,
-  changeName: string,
-  archivedOn: string
-): string {
-  const fm = parseLeadingFrontmatter(content);
-  if (!fm.present) return content;
-
-  const entry = archiveSourceEntry(changeName, archivedOn);
-  const sourcesIndex = fm.lines.findIndex((line) => /^sources:\s*$/.test(line));
-  if (sourcesIndex === -1) return content;
-
-  // Collect the existing list items directly under `sources:`.
-  let end = sourcesIndex + 1;
-  let indent = '  ';
-  let sawItem = false;
-  while (end < fm.lines.length) {
-    const match = fm.lines[end].match(/^(\s+)-\s+(.*)$/);
-    if (!match) break;
-    if (!sawItem) {
-      indent = match[1];
-      sawItem = true;
+  // Linear scan: every character is visited once. A `/<!--[\s\S]*?--!?>/g`
+  // replace re-scans to end of file from every `<!--`, which is quadratic on a
+  // spec dense in comment openers.
+  let out = '';
+  let index = 0;
+  for (;;) {
+    const open = content.indexOf('<!--', index);
+    if (open === -1) return out + content.slice(index);
+    out += content.slice(index, open);
+    // `--!>` is a comment terminator as well as `-->`.
+    let close = -1;
+    for (let i = open + 4; i < content.length; i++) {
+      if (content.startsWith('-->', i)) {
+        close = i + 3;
+        break;
+      }
+      if (content.startsWith('--!>', i)) {
+        close = i + 4;
+        break;
+      }
     }
-    if (match[2].trim() === entry) return content; // already recorded
-    end++;
+    // A comment that is never closed runs to end of file, so everything after
+    // it is commented out too. Without this an unterminated `<!--` above a
+    // `## Purpose` left the commented-out header looking real (#1413).
+    if (close === -1) return out + blank(content.slice(open));
+    out += blank(content.slice(open, close));
+    index = close;
   }
-
-  const updated = [...fm.lines];
-  updated.splice(end, 0, `${indent}- ${entry}`);
-  return `---\n${updated.join('\n')}\n---\n${fm.body}`;
 }
 
 /**
@@ -1129,8 +1385,10 @@ export function appendArchiveSource(
  * section is absent or its body is empty.
  */
 function extractPurposeSection(content: string): string | undefined {
-  const normalized = content.replace(/\r\n?/g, '\n');
-  const lines = normalized.split('\n');
+  const lines = content.replace(/^﻿/, '').replace(/\r\n?/g, '\n').split('\n');
+  // Frontmatter is opaque, so a stray `<!--` or fence in it cannot hide the Purpose.
+  lines.fill('', 0, findFrontmatterEnd(lines));
+  const normalized = lines.join('\n');
   // Structure is read from the masked copy so a commented-out or fenced
   // `## Purpose` is not mistaken for the real one; the body is returned from
   // the original lines so an author's own comments and fences survive intact.
@@ -1138,7 +1396,7 @@ function extractPurposeSection(content: string): string | undefined {
   const fenceMask = buildCodeFenceMask(masked);
   const isStructural = (i: number) => !fenceMask[i];
 
-  const start = masked.findIndex((line, i) => isStructural(i) && /^##\s+Purpose\s*$/i.test(line));
+  const start = masked.findIndex((line, i) => isStructural(i) && /^##\s+Purpose(?:[ \t]+#+)?\s*$/i.test(line));
   if (start === -1) return undefined;
 
   let end = masked.length;
@@ -1201,44 +1459,10 @@ function readableOverview(skeleton: string, specName: string): string | null {
  * invents the Purpose for a brand-new main spec either way, and the author's
  * own wording beats a placeholder they then have to hand-edit.
  */
-export function buildSpecSkeleton(
-  specFolderName: string,
-  changeName: string,
-  purpose?: string,
-  options: { archivedOn?: string; deltaContent?: string } = {}
-): string {
+export function buildSpecSkeleton(specFolderName: string, changeName: string, purpose?: string): string {
   const titleBase = specFolderName;
-  // Fork wording: the upstream placeholder read like a filled-in field and
-  // survived into merged specs. Keep it obviously a to-do. Upstream's carry-over
-  // still wins when the delta authored its own Purpose.
   const purposeBody =
     purpose?.trim() ||
-    `TBD(archive): describe what this capability is for and replace this line ` +
-      `— created by archiving change ${changeName}.`;
-
-  // Fork customization: emit the frontmatter the archive workflow documents
-  // (`type: capability`, `id`, `sources`) so a freshly created capability spec
-  // is not left for a human to hand-patch. `module` / `scope` are carried over
-  // from the delta spec when it declares them and omitted otherwise - the
-  // skeleton never invents a value it was not given.
-  const archivedOn = options.archivedOn ?? archiveDateStamp();
-  const carried: string[] = [];
-  if (options.deltaContent) {
-    const deltaFm = parseLeadingFrontmatter(options.deltaContent);
-    for (const key of ['module', 'scope']) {
-      const line = deltaFm.lines.find((l) => new RegExp(`^${key}:\\s+\\S`).test(l));
-      if (line) carried.push(line);
-    }
-  }
-  const frontmatter = [
-    '---',
-    'type: capability',
-    `id: ${specFolderName}`,
-    ...carried,
-    'sources:',
-    `  - ${archiveSourceEntry(changeName, archivedOn)}`,
-    '---',
-  ].join('\n');
-
-  return `${frontmatter}\n# ${titleBase} Specification\n\n## Purpose\n${purposeBody}\n\n## Requirements\n`;
+    `${PURPOSE_PLACEHOLDER_PREFIX}${changeName}${PURPOSE_PLACEHOLDER_SUFFIX}`;
+  return `# ${titleBase} Specification\n\n## Purpose\n\n${purposeBody}\n\n## Requirements\n`;
 }

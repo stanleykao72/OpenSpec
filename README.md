@@ -33,21 +33,16 @@ Our philosophy:
 → scalable from personal projects to enterprises
 ```
 
-> [!TIP]
-> **New workflow now available!** We've rebuilt OpenSpec with a new artifact-guided workflow.
->
-> Run `/opsx:propose "your idea"` to get started. → [Learn more here](docs/opsx.md)
-
 <p align="center">
   Follow <a href="https://x.com/0xTab">@0xTab on X</a> for updates · Join the <a href="https://discord.gg/YctCnvvshC">OpenSpec Discord</a> for help and questions.
 </p>
 
-<!-- TODO: Add GIF demo of /opsx:propose → /opsx:archive workflow -->
+<!-- TODO: Add GIF demo of /openspec-propose → /openspec-archive-change workflow -->
 
 ## See it in action
 
 ```text
-You: /opsx:explore
+You: /openspec-explore
 AI:  What would you like to explore?
 You: I want dark mode but I'm not sure how to do it cleanly.
 AI:  Let me look at your styling setup...
@@ -55,7 +50,7 @@ AI:  Let me look at your styling setup...
      with system-preference detection. No new dependencies. Scope it?
 You: Yes, let's do it.
 
-You: /opsx:propose add-dark-mode
+You: /openspec-propose add-dark-mode
 AI:  Created openspec/changes/add-dark-mode/
      ✓ proposal.md — why we're doing this, what's changing
      ✓ specs/       — requirements and scenarios
@@ -63,7 +58,7 @@ AI:  Created openspec/changes/add-dark-mode/
      ✓ tasks.md     — implementation checklist
      Ready for implementation!
 
-You: /opsx:apply
+You: /openspec-apply-change
 AI:  Implementing tasks...
      ✓ 1.1 Add theme context provider
      ✓ 1.2 Create toggle component
@@ -71,7 +66,7 @@ AI:  Implementing tasks...
      ✓ 2.2 Wire up localStorage
      All tasks complete!
 
-You: /opsx:archive
+You: /openspec-archive-change
 AI:  Archived to openspec/changes/archive/2025-01-23-add-dark-mode/
      Specs updated. Ready for the next feature.
 ```
@@ -112,23 +107,29 @@ OpenSpec is built with OpenSpec — browse this repo's live [specs](openspec/spe
 
 Solo, OpenSpec keeps you and your AI honest on a single repo. On a team, the hard part moves: a feature spans the API server, the web app, and a shared library; requirements are owned by one team and consumed by others; planning starts before any code exists.
 
-**[Stores](docs/stores-beta/user-guide.md)** are the answer — planning in a repo of its own. The same `openspec/` shape you already know (specs and changes), shared by `git push` like anything else. One source of truth your whole team and every coding agent can read, across every repo.
+**[Stores](https://openspec.dev/docs/stores)** are the answer — planning in a repo of its own. The same `openspec/` shape you already know (specs and changes), shared by `git push` like anything else. One source of truth your whole team and every coding agent can read, across every repo.
 
 - **Cross-repo features** — one change, one plan, even when the code lands in three repos.
 - **Shared requirements** — a platform team owns the specs; product teams reference them read-only, right where their coding agent can read them. No drifting wiki.
 - **Plan before code** — capture the plan in the store now; the code repos catch up later.
 
-> Stores are in **beta**. Start with the [Stores User Guide](docs/stores-beta/user-guide.md).
+> Stores are in **beta**. Start with the [Stores guide](https://openspec.dev/docs/stores).
 
 ## Quick Start
 
-**Requires Node.js 20.19.0 or higher.**
-
-Install OpenSpec globally:
+Install OpenSpec. On macOS or Linux, in your terminal:
 
 ```bash
-npm install -g @fission-ai/openspec@latest
+curl -fsSL https://openspec.dev/cli/install.sh | sh
 ```
+
+On Windows, in PowerShell:
+
+```powershell
+irm https://openspec.dev/cli/install.ps1 | iex
+```
+
+Prefer a package manager? `npm install -g @fission-ai/openspec@latest` (needs Node.js 22.20.0 or higher) or the official [Homebrew formula](https://formulae.brew.sh/formula/openspec), `brew install openspec`.
 
 Then navigate to your project directory and initialize:
 
@@ -137,50 +138,33 @@ cd your-project
 openspec init
 ```
 
-> **Want your AI to do it?** Paste the [setup prompt](docs/installation.md#install-with-your-ai-assistant) into your coding assistant — it installs the CLI, runs `openspec init`, and verifies the result.
+> **Want your AI to do it?** Paste the [setup prompt](https://openspec.dev/docs/installation#install-with-your-ai-assistant) into your coding assistant — it installs the CLI, runs `openspec init`, and verifies the result.
 
 Now talk to your AI:
 
-- **Not sure what to build yet?** Start with `/opsx:explore`, a no-stakes thinking partner that reads your code, weighs options, and shapes a plan before anything is written. ([Explore guide](docs/explore.md))
-- **Already know what you want?** Go straight to `/opsx:propose <what-you-want-to-build>`.
+- **Not sure what to build yet?** Start with `/openspec-explore`, a no-stakes thinking partner that reads your code, weighs options, and shapes a plan before any code gets written. ([Quickstart](https://openspec.dev/docs/quickstart))
+- **Already know what you want?** Go straight to `/openspec-propose <what-you-want-to-build>`.
 
-Both are in the default profile. If you want the expanded workflow (`/opsx:new`, `/opsx:continue`, `/opsx:ff`, `/opsx:verify`, `/opsx:bulk-archive`, `/opsx:onboard`), select it with `openspec config profile` and apply with `openspec update`.
+Both are in the default profile. If you want the expanded workflow (`openspec-new-change`, `openspec-continue-change`, `openspec-ff-change`, `openspec-verify-change`, `openspec-bulk-archive-change`, `openspec-onboard`), select it with `openspec config profile` and apply with `openspec update`.
 
-`/opsx:propose` is the canonical name; your tool may spell it `/opsx-propose` (Cursor, GitHub Copilot), `@opsx-propose` (Amazon Q) or `$openspec-propose` (Codex). `openspec init` prints the right form for the tools you picked — see [How To Invoke](docs/supported-tools.md#how-to-invoke).
+These are skills. Most tools invoke them as `/openspec-propose` and Codex as `$openspec-propose`, or you can ask for the work in plain words. `openspec init` prints the right form for the tools you picked — see [Supported Tools](https://openspec.dev/docs/supported-tools). Coming from 1.x and its `/opsx:*` commands? See [Upgrade to 2.0](https://openspec.dev/docs/upgrade-to-2).
 
 > [!NOTE]
-> Not sure if your tool is supported? [View the full list](docs/supported-tools.md) – we support 30+ tools and growing.
+> Not sure if your tool is supported? [View the full list](https://openspec.dev/docs/supported-tools) – we support 30+ tools and growing.
 >
-> Also works with pnpm, yarn, bun, and nix. [See installation options](docs/installation.md).
+> Also works with npm, Homebrew, pnpm, yarn, bun, and Nix. [See installation options](https://openspec.dev/docs/installation).
 
 ## Docs
 
-**Start here:** the **[Documentation Home](docs/README.md)** maps everything. New to OpenSpec? Read [Getting Started](docs/getting-started.md), then [How Commands Work](docs/how-commands-work.md) (where you actually type `/opsx:propose`).
+Full documentation lives at **[openspec.dev/docs](https://openspec.dev/docs)**.
 
-→ **[Getting Started](docs/getting-started.md)**: first steps<br>
-→ **[Explore First](docs/explore.md)**: think it through with `/opsx:explore` before you commit<br>
-→ **[How Commands Work](docs/how-commands-work.md)**: where slash commands run vs the CLI<br>
-→ **[Core Concepts at a Glance](docs/overview.md)**: the whole mental model, one page<br>
-→ **[Examples & Recipes](docs/examples.md)**: real changes, start to finish<br>
-→ **[Workflows](docs/workflows.md)**: combos and patterns<br>
-→ **[Existing Projects](docs/existing-projects.md)**: adopt OpenSpec on a brownfield codebase<br>
-→ **[Editing a Change](docs/editing-changes.md)**: update artifacts, go back, reconcile manual edits<br>
-→ **[Commands](docs/commands.md)**: slash commands & skills<br>
-→ **[CLI](docs/cli.md)**: terminal reference<br>
-→ **[Stores](docs/stores-beta/user-guide.md)**: plan in a separate repo, shared across your team (beta)<br>
-→ **[Supported Tools](docs/supported-tools.md)**: tool integrations & install paths<br>
-→ **[Concepts](docs/concepts.md)**: how it all fits<br>
-→ **[Multi-Language](docs/multi-language.md)**: multi-language support<br>
-→ **[Customization](docs/customization.md)**: make it yours<br>
-→ **[FAQ](docs/faq.md)** · **[Troubleshooting](docs/troubleshooting.md)** · **[Glossary](docs/glossary.md)**: quick help
-
-
-## Community schemas
-
-Third-party schema bundles distributed via standalone repositories — these provide opinionated workflows that integrate OpenSpec with other tools, similar to how [github/spec-kit's community extension catalog](https://github.com/github/spec-kit/tree/main/extensions) handles tool integrations.
-
-→ **[Browse the catalog](docs/customization.md#community-schemas)** in the customization docs.
-
+→ **[Quickstart](https://openspec.dev/docs/quickstart)**: your first change, start to finish<br>
+→ **[Set up your project](https://openspec.dev/docs/setup)**: what `openspec init` installs<br>
+→ **[CLI](https://openspec.dev/docs/cli)**: terminal reference<br>
+→ **[Supported Tools](https://openspec.dev/docs/supported-tools)**: tool integrations & install paths<br>
+→ **[Customize](https://openspec.dev/docs/customize)**: profiles, project config, and schemas<br>
+→ **[Stores](https://openspec.dev/docs/stores)**: plan in a separate repo, shared across your team (beta)<br>
+→ **[Community](https://openspec.dev/docs/community)**: custom schema examples and projects built with OpenSpec
 
 ## Why OpenSpec?
 
@@ -189,7 +173,7 @@ AI coding assistants are powerful but unpredictable when requirements live only 
 - **Agree before you build** — human and AI align on specs before code gets written
 - **Stay organized** — each change gets its own folder with proposal, specs, design, and tasks
 - **Work fluidly** — update any artifact anytime, no rigid phase gates
-- **Use your tools** — works with 30+ AI assistants via slash commands
+- **Use your tools** — works with 30+ AI assistants via skills
 
 ### How we compare
 
@@ -201,297 +185,27 @@ AI coding assistants are powerful but unpredictable when requirements live only 
 
 ## Updating OpenSpec
 
-**Upgrade the package**
+**Upgrade the CLI**
+
+With the standalone install, run `openspec install`. If you installed with npm:
 
 ```bash
 npm install -g @fission-ai/openspec@latest
 ```
 
+If you installed OpenSpec with Homebrew:
+
+```bash
+brew upgrade openspec
+```
+
 **Refresh agent instructions**
 
-Run this inside each project to regenerate AI guidance and ensure the latest slash commands are active:
+Run this once to refresh the skills installed on your machine. If your team keeps skills in Git, run it in each project that commits them.
 
 ```bash
 openspec update
 ```
-
-## Plugins
-
-OpenSpec supports a plugin system for extending lifecycle hooks, gate types, and schemas without modifying core.
-
-### Quick Start
-
-1. Create a plugin directory with a manifest:
-
-```
-openspec/plugins/my-plugin/
-  plugin.yaml
-  hooks/
-    my-hook.md
-```
-
-2. Define `plugin.yaml`:
-
-```yaml
-name: my-plugin
-version: 1.0.0
-description: My custom lifecycle hooks
-openspec: ">=1.2.0"
-
-hooks:
-  archive.post:
-    - id: notify
-      handler:
-        type: command
-        run: "echo 'Archived ${OPENSPEC_CHANGE_NAME}'"
-```
-
-3. Enable in `openspec/config.yaml`:
-
-```yaml
-schema: spec-driven
-plugins:
-  - my-plugin
-```
-
-4. Verify: `openspec plugin list`
-
-### Plugin Manifest (`plugin.yaml`)
-
-| Field | Type | Required | Description |
-|-------|------|----------|-------------|
-| `name` | string | Yes | Plugin name |
-| `version` | string | Yes | Semver version |
-| `description` | string | No | Brief description |
-| `openspec` | string | No | Compatible OpenSpec version range (e.g., `">=1.2.0"`) |
-| `schemas` | string[] | No | Schema names bundled in `schemas/` subdirectory |
-| `config` | object | No | Config schema (category → field → {type, required, default}) |
-| `hooks` | object | No | Lifecycle hooks by hook point |
-| `gates` | GateDefinition[] | No | Custom gate types for schema `apply.gates` |
-| `skill_overlays` | object | No | Content to inject into generated skills/commands per workflow |
-
-### Hook Points
-
-| Hook Point | When | Use Case |
-|------------|------|----------|
-| `propose.pre` | Before proposal creation | Pre-checks |
-| `propose.post` | After proposal creation | Notifications |
-| `apply.pre` | Before apply phase | Git branch creation, env setup |
-| `apply.post` | After all tasks complete | Cleanup, notifications |
-| `archive.pre` | Before archive operation | Validation, blocking checks |
-| `archive.post` | After archive completes | Obsidian sync, git cleanup |
-
-### Handler Types
-
-Hooks and gates support three handler types:
-
-- **`command`** — Execute a shell command. Exit code 0 = success.
-- **`prompt`** — Output a markdown prompt for the AI agent to execute.
-- **`both`** — Run a command first, then output a prompt with `{{command_output}}`.
-
-```yaml
-hooks:
-  archive.post:
-    # Shell command (deterministic)
-    - id: git-cleanup
-      handler:
-        type: command
-        run: "git branch -d feature/${OPENSPEC_CHANGE_NAME}"
-        ignore_failure: true
-
-    # AI prompt (judgment-based)
-    - id: obsidian-sync
-      handler:
-        type: prompt
-        file: hooks/obsidian-sync.md
-```
-
-### Environment Variables
-
-Command handlers receive these environment variables:
-
-| Variable | Description |
-|----------|-------------|
-| `OPENSPEC_CHANGE_NAME` | Change name |
-| `OPENSPEC_CHANGE_DIR` | Absolute path to change directory |
-| `OPENSPEC_SCHEMA` | Schema name |
-| `OPENSPEC_PROJECT_ROOT` | Absolute path to project root |
-| `OPENSPEC_PHASE` | Current phase (propose, apply, archive) |
-| `OPENSPEC_HOOK_POINT` | Hook point (e.g., archive.post) |
-| `OPENSPEC_ARCHIVE_DIR` | Archive destination (archive.post only) |
-
-Plugin config values are available as `OPENSPEC_PLUGIN_CONFIG_{CATEGORY}_{FIELD}`.
-
-### Plugin Config
-
-Plugins can declare configuration requirements. Users provide values in `config.yaml`:
-
-```yaml
-# plugin.yaml
-config:
-  obsidian:
-    vault:
-      type: string
-      required: true
-    target_pattern:
-      type: string
-      default: "modules/{module}"
-
-# config.yaml
-plugins:
-  - my-plugin
-plugin_config:
-  my-plugin:
-    obsidian:
-      vault: "my-specs"
-```
-
-### Skill Overlays
-
-Plugins can inject content into generated skill and command files. When `openspec update` runs, overlay content is appended to the corresponding workflow's output.
-
-```yaml
-# plugin.yaml
-skill_overlays:
-  apply:
-    append: overlays/apply-orchestration.md
-  explore:
-    append: overlays/explore-research.md
-```
-
-Create the overlay files in your plugin directory:
-
-```
-my-plugin/
-  plugin.yaml
-  overlays/
-    apply-orchestration.md    # Appended to the apply skill/command
-    explore-research.md       # Appended to the explore skill/command
-```
-
-After `openspec update --force`, the generated skill files include the overlay content. Multiple plugins' overlays are appended in whitelist order. Missing overlay files produce a warning but don't block generation.
-
-Currently only `append` is supported. Future versions may add `prepend` and `replace_section`.
-
-### Plugin-Provided Schemas and Gates
-
-Plugins can bundle schemas in a `schemas/` subdirectory and custom gate types. See `openspec plugin info <name>` for details on any installed plugin.
-
-### Resolution Order
-
-Plugins resolve from three locations (highest priority first):
-
-1. **Project-local**: `openspec/plugins/<name>/`
-2. **User-global**: `~/.local/share/openspec/plugins/<name>/`
-3. **Package built-in**: `<openspec-package>/plugins/<name>/`
-
-Only plugins listed in `config.yaml`'s `plugins` array are loaded. Order in the array determines hook execution order.
-
-### CLI Commands
-
-```bash
-openspec plugin list          # Show all available plugins
-openspec plugin list --json   # Machine-readable output
-openspec plugin info <name>   # Detailed plugin information
-```
-
-## Orchestration
-
-OpenSpec supports parallel execution hints via `--subagents` and `--teams` flags. The CLI declares WHAT can be parallel; the AI harness decides HOW.
-
-### Flags
-
-```bash
-openspec instructions apply --change my-change --subagents --json
-openspec instructions apply --change my-change --teams --json
-```
-
-Flags are mutually exclusive and available on all `openspec instructions <phase>` commands.
-
-### Plugin Orchestration Declaration
-
-Plugins declare parallel capabilities on gates and hooks:
-
-```yaml
-# plugin.yaml
-gates:
-  - id: claude-review
-    handler:
-      type: prompt
-      file: gates/claude-review.md
-    orchestration:
-      parallel_with: ["codex-review"]   # Can run alongside codex-review
-      preferred_mode: teams              # Suggest teams mode
-
-  - id: codex-review
-    handler:
-      type: prompt
-      file: gates/codex-review.md
-    orchestration:
-      parallel_with: ["claude-review"]   # Bidirectional declaration required
-      preferred_mode: teams
-```
-
-Both sides must declare `parallel_with` (bidirectional). Unidirectional declarations emit a warning and default to sequential.
-
-### Schema Orchestration Override
-
-Schemas can override plugin declarations at the project level:
-
-```yaml
-# schema.yaml
-apply:
-  orchestration:
-    parallel_groups:
-      - gates: ["claude-review", "codex-review"]
-        parallel: true
-        mode: teams
-        synthesis: require-both-pass    # Both must pass
-```
-
-### Two-Layer Resolution
-
-```
-User flag (--teams)  →  mode only, doesn't force parallel grouping
-         ↓
-Schema orchestration →  final decision on parallel groups + synthesis
-         ↓
-Plugin declaration   →  default capabilities (parallel_with)
-         ↓
-Default              →  sequential execution
-```
-
-Schema always wins. Plugin is the default when schema is silent.
-
-### Task Group Parallelism
-
-Tasks in `tasks.md` are grouped by `## N.` section headers:
-
-- **Intra-group**: Tasks within a group run in parallel (`parallel: true`)
-- **Inter-group**: Sequential by default (group N depends on N-1)
-- **Explicit parallel**: Add `<!-- parallel-with: 1 -->` in a section header to override
-
-Domain tags `[domain: backend]` enable `--teams` assignment to specialized agents.
-
-### Gate Result Persistence
-
-Gate results are written to `.gates/` in the change directory (gitignored):
-
-```
-openspec/changes/my-change/
-└── .gates/
-    ├── claude-review.json
-    ├── codex-review.json
-    └── synthesis.json
-```
-
-### Synthesis Strategies
-
-| Strategy | Behavior |
-|----------|----------|
-| `require-both-pass` | All gates in the group must pass |
-| `any-pass` | At least one gate must pass |
-| `majority` | More than half must pass |
 
 ## Usage Notes
 
@@ -501,21 +215,9 @@ openspec/changes/my-change/
 
 ## Contributing
 
-**Small fixes** — Bug fixes, typo corrections, and minor improvements can be submitted directly as PRs.
+Every change starts as an issue. We discuss it there, and if we agree to pursue it, a maintainer implements the change or invites you to build it with us.
 
-**Larger changes** — For new features, significant refactors, or architectural changes, please submit an OpenSpec change proposal first so we can align on intent and goals before implementation begins.
-
-When writing proposals, keep the OpenSpec philosophy in mind: we serve a wide variety of users across different coding agents, models, and use cases. Changes should work well for everyone.
-
-**AI-generated code is welcome** — as long as it's been tested and verified. PRs containing AI-generated code should mention the coding agent and model used (e.g., "Generated with Claude Code using claude-opus-4-5-20251101").
-
-### Development
-
-- Install dependencies: `pnpm install`
-- Build: `pnpm run build`
-- Test: `pnpm test`
-- Develop CLI locally: `pnpm run dev` or `pnpm run dev:cli`
-- Conventional commits (one-line): `type(scope): subject`
+→ **[CONTRIBUTING.md](CONTRIBUTING.md)**: the full process, from first issue to merged PR
 
 ## Other
 

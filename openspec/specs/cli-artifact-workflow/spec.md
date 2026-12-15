@@ -2,7 +2,9 @@
 
 ## Purpose
 Define artifact workflow CLI behavior (`status`, `instructions`, `templates`, and setup flows) for scaffolded and active changes.
+
 ## Requirements
+
 ### Requirement: Status Command
 
 The system SHALL display artifact completion status for a change, including scaffolded (empty) changes.
@@ -80,6 +82,31 @@ The workflow SHALL use `openspec status` output to determine what can be created
 - **THEN** `openspec status --change <id>` identifies ready artifacts with `[ ]`
 - **AND** the first `[ ]` entry is the schema's recommended next artifact
 - **AND** no dedicated "next command" is required to continue the workflow
+
+#### Scenario: Status names the command that moves the change forward
+
+- **WHEN** a user runs `openspec status --change <id>` in text mode and a next step resolves
+- **THEN** the output ends with a `Next:` line naming exactly one command to run
+- **AND** that command is `openspec instructions <artifact> --change "<id>" --json` for the first ready artifact while any planning artifact is still ready
+- **AND** it is `openspec instructions apply --change "<id>" --json` once every non-skipped planning artifact exists, printed after the completion line rather than in place of it, because that line alone reads as "you are done" while implementation tasks remain
+- **AND** the named artifact is never one the change skipped, which satisfies its dependents but must not be created
+- **AND** the artifact id comes from the resolved schema, so a project whose schema declares neither of the default artifact names still gets a usable command
+
+#### Scenario: The named command carries the store selection
+
+- **WHEN** the resolved root is a store
+- **THEN** the `Next:` command includes `--store <id>`, so it resolves against the same root the status was read from rather than the pointer repo
+
+#### Scenario: Both surfaces name the same command
+
+- **WHEN** a next step resolves
+- **THEN** the command printed on the `Next:` line and the command inside the JSON `nextSteps` sentence are derived from one resolution, so the two surfaces cannot name different commands
+- **AND** the `Next:` line never appears in `--json` output, which stays parseable
+
+#### Scenario: No next step resolves
+
+- **WHEN** no artifact is ready and planning is not complete, or a change in an `--all` sweep failed to load
+- **THEN** no `Next:` line is printed for it, rather than a guessed or shared command
 
 ### Requirement: Instructions Command
 
@@ -183,17 +210,6 @@ The system SHALL provide consistent output formatting.
 - **WHEN** loading change state takes time
 - **THEN** the system displays a spinner during loading
 
-### Requirement: Experimental Isolation
-The system SHALL implement artifact workflow commands in isolation for easy removal.
-
-#### Scenario: Single file implementation
-- **WHEN** artifact workflow feature is implemented
-- **THEN** all commands are in `src/commands/artifact-workflow.ts`
-
-#### Scenario: Help text marking
-- **WHEN** user runs `--help` on any artifact workflow command
-- **THEN** help text indicates the command is experimental
-
 ### Requirement: Schema Apply Block
 
 The system SHALL support an `apply` block in schema definitions that controls when and how implementation begins.
@@ -208,8 +224,8 @@ The system SHALL support an `apply` block in schema definitions that controls wh
 #### Scenario: Schema without apply block
 
 - **WHEN** a schema has no `apply` block
-- **THEN** the system requires all artifacts to exist before apply is available
-- **AND** uses default instruction: "All artifacts complete. Proceed with implementation."
+- **THEN** the system requires all non-skipped artifacts to exist before apply is available
+- **AND** once those artifacts exist, uses default instruction: "All required artifacts complete. Proceed with implementation."
 
 ### Requirement: Apply Instructions Command
 
@@ -275,23 +291,24 @@ The `artifact-experimental-setup` command SHALL accept a `--tool <tool-id>` flag
 
 ### Requirement: Output messaging
 
-The setup command SHALL display clear output about what was generated.
+The `openspec init` command SHALL display clear output about what was generated.
 
 #### Scenario: Show target tool in output
 
-- **WHEN** setup command runs successfully
-- **THEN** output includes the target tool name (e.g., "Setting up for Cursor...")
+- **WHEN** initialization creates or refreshes a tool configuration
+- **THEN** output includes the tool name under `Created:` or `Refreshed:`, respectively
 
 #### Scenario: Show generated paths
 
-- **WHEN** setup command completes
-- **THEN** output lists all generated skill file paths
-- **AND** lists all generated command file paths (if applicable)
+- **WHEN** initialization generates skills or commands
+- **THEN** output summarizes their counts and destination directories
+- **AND** only reports the types enabled by the selected profile and delivery mode
 
 #### Scenario: Show skipped commands message
 
-- **WHEN** command generation is skipped due to missing adapter
-- **THEN** output includes message: "Command generation skipped - no adapter for <tool>"
+- **WHEN** initialization skips command generation due to a missing adapter
+- **THEN** output includes message: "Commands skipped for: <tools> (no adapter)"
+- **AND** `<tools>` lists the skipped tool IDs separated by commas
 
 ### Requirement: Status JSON provides planning context
 The status command SHALL provide machine-readable planning context for changes.
@@ -330,3 +347,37 @@ Generated workflow skills SHALL use OpenSpec CLI output as the source of truth f
 - **WHEN** a generated workflow skill is about to create or update an artifact
 - **THEN** it SHALL instruct the agent to run `openspec instructions <artifact> --change <id> --json`
 - **AND** it SHALL write to the resolved artifact path returned by the command
+
+### Requirement: Apply instructions include current operation inputs
+
+The system SHALL include current project context and apply operation guidance as separate optional fields in schema-aware apply instruction output without changing existing apply state behavior.
+
+#### Scenario: Apply JSON contains context and guidance
+
+- **WHEN** a user runs `openspec instructions apply --change <id> --json`
+- **AND** config contains project context and `operations.apply.guidance`
+- **THEN** the JSON contains separate `context` and `operationGuidance` fields
+- **AND** preserves existing apply state, task, progress, context-file, reference, and root fields
+
+#### Scenario: Apply text contains context and guidance
+
+- **WHEN** a user runs `openspec instructions apply --change <id>` with configured context and apply guidance
+- **THEN** text output labels project context as a required instruction input
+- **AND** labels operation guidance as separate advisory input
+- **AND** preserves the built-in apply instruction content
+
+#### Scenario: Apply has artifact rules only
+
+- **WHEN** config contains artifact rules but no apply operation guidance
+- **THEN** apply instruction output does not expose artifact rules as operation guidance
+
+#### Scenario: Apply reads current config
+
+- **WHEN** config changes between two apply instruction calls
+- **THEN** the second output reflects the current context and apply guidance
+
+#### Scenario: Apply operation inputs are absent
+
+- **WHEN** config has no non-empty context or apply guidance
+- **THEN** apply output omits both optional fields
+- **AND** otherwise matches existing apply behavior

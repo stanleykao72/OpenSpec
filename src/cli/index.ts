@@ -1,65 +1,32 @@
-import { asStatus } from '../commands/shared-output.js';
 import { Command, Option } from 'commander';
 import { createRequire } from 'module';
-import ora from 'ora';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { existsSync, promises as fs } from 'fs';
-import { AI_TOOLS, TOOL_ID_ALIASES } from '../core/config.js';
-import { UpdateCommand } from '../core/update.js';
-import {
-  getAvailableCliUpdate,
-  displayCliUpdateNote,
-  shouldOfferUpgrade,
-  getInstallDir,
-  offerCliUpgrade,
-  rerunUpdateWithUpgradedCli,
-  displayUpgradeCommand,
-  isSourceCheckout,
-} from '../core/version-check.js';
-import { ListCommand } from '../core/list.js';
-import { ArchiveCommand, type ArchiveOptions } from '../core/archive.js';
-import { ViewCommand } from '../core/view.js';
-import { resolveRootForCommand, toRootOutput } from '../core/root-selection.js';
-import { registerSpecCommand } from '../commands/spec.js';
-import { ChangeCommand } from '../commands/change.js';
-import { ValidateCommand } from '../commands/validate.js';
-import { ShowCommand } from '../commands/show.js';
-import { CompletionCommand } from '../commands/completion.js';
-import { FeedbackCommand } from '../commands/feedback.js';
-import { registerConfigCommand } from '../commands/config.js';
-import { registerSchemaCommand } from '../commands/schema.js';
-import { registerPluginCommand } from '../commands/plugin.js';
-import { readProjectConfig } from '../core/project-config.js';
-import { loadPlugins } from '../core/plugin/loader.js';
-import { validateAllPluginConfigs } from '../core/plugin/config-validator.js';
-import { GateCommand } from '../commands/gate.js';
-import { HtmlCommand } from '../commands/html.js';
-import { RunCommand } from '../commands/run.js';
-import { registerStoreCommand } from '../commands/store.js';
-import { registerDoctorCommand } from '../commands/doctor.js';
-import { registerContextCommand } from '../commands/context.js';
-import { registerWorksetCommand } from '../commands/workset.js';
-import {
-  statusCommand,
-  BATCH_STATUS_FAILURE_PAYLOAD,
-  instructionsCommand,
-  applyInstructionsCommand,
-  archiveInstructionsCommand,
-  templatesCommand,
-  schemasCommand,
-  newChangeCommand,
-  DEFAULT_SCHEMA,
-  type StatusOptions,
-  type InstructionsOptions,
-  type TemplatesOptions,
-  type SchemasOptions,
-  type NewChangeOptions,
+import type { ArchiveOptions } from '../core/archive.js';
+import type { LifecycleActionsOptions } from '../commands/lifecycle.js';
+import { registerSpecCommand } from './commands/spec.js';
+import { registerConfigCommand } from './commands/config.js';
+import { registerPresetCommand } from './commands/preset.js';
+import { registerSchemaCommand } from './commands/schema.js';
+import { registerStoreCommand } from './commands/store.js';
+import { registerDoctorCommand } from './commands/doctor.js';
+import { registerContextCommand } from './commands/context.js';
+import { registerWorksetCommand } from './commands/workset.js';
+import { DEFAULT_SCHEMA } from '../commands/workflow/default-schema.js';
+import type {
+  StatusOptions,
+  InstructionsOptions,
+  TemplatesOptions,
+  SchemasOptions,
+  NewChangeOptions,
 } from '../commands/workflow/index.js';
-import { maybeShowTelemetryNotice, trackCommand, shutdown } from '../telemetry/index.js';
-import { maybeShowCompletionTip } from '../core/completion-tip.js';
 import { COMMON_FLAGS } from '../core/completions/shared-flags.js';
-import { isInteractive } from '../utils/interactive.js';
+
+// Startup cost: every command's implementation, and the packages it uses,
+// loads with `await import()` inside its action. This module and
+// ./commands/ only define commands (names, options, help), so `--version`,
+// `--help`, and each command load no other command's implementation.
 
 const STORE_OPTION_DESCRIPTION = COMMON_FLAGS.store.description;
 
@@ -74,13 +41,14 @@ function hiddenStorePathOption(): Option {
   ).hideHelp();
 }
 
-function failWithError(
+async function failWithError(
   error: unknown,
   json?: { enabled: boolean | undefined; payload?: Record<string, unknown>; fallbackCode?: string }
-): void {
+): Promise<void> {
   // The agent contract: every --json failure leaves exactly one JSON
   // document on stdout (the command's null-shape plus a status array).
   if (json?.enabled) {
+    const { asStatus } = await import('../commands/shared-output.js');
     console.log(
       JSON.stringify(
         { ...(json.payload ?? {}), status: [asStatus(error, json.fallbackCode ?? 'command_error')] },
@@ -91,6 +59,7 @@ function failWithError(
     process.exitCode = 1;
     return;
   }
+  const { default: ora } = await import('ora');
   ora().fail(`Error: ${(error as Error).message}`);
   // Resolution and store errors carry a pasteable fix - never drop it.
   const fix = (error as { diagnostic?: { fix?: string } }).diagnostic?.fix;
@@ -98,6 +67,17 @@ function failWithError(
     console.error(`Fix: ${fix}`);
   }
   process.exitCode = process.exitCode ?? 1;
+}
+
+/** Reports an error from a deprecated `openspec change` command. */
+async function failChangeCommand(error: unknown, json: boolean | undefined): Promise<void> {
+  const { isPresetError } = await import('../core/presets/errors.js');
+  if (isPresetError(error)) {
+    await failWithError(error, { enabled: json });
+    return;
+  }
+  console.error(`Error: ${(error as Error).message}`);
+  process.exitCode = 1;
 }
 
 const program = new Command();
@@ -156,6 +136,14 @@ export function isCompletionRun(commandPath: string): boolean {
 }
 
 /**
+ * True for the hidden `__complete` resolver alone. It runs on every Tab press,
+ * so the hooks skip telemetry and the completion tip for it entirely.
+ */
+export function isTabCompletionRun(commandPath: string): boolean {
+  return commandPath === '__complete';
+}
+
+/**
  * True when the first-run completions tip must be deferred rather than shown.
  *
  * Deferring keeps the tip unconsumed, so it still reaches the user on a later
@@ -176,6 +164,48 @@ program
 // Global options
 program.option('--no-color', 'Disable color output');
 
+program
+  .command('version')
+  .description('Report the installed OpenSpec version and update availability')
+  .option('--json', 'Output as JSON')
+  .option('--check', 'Check the registry for a newer version')
+  .action(async (options: { json?: boolean; check?: boolean }) => {
+    const {
+      getCliInstallInfo,
+      checkForCliUpdate,
+      getCliUpdateCommand,
+      canSelfUpgrade,
+      buildVersionReportLines,
+    } = await import('../core/version-check.js');
+    const install = getCliInstallInfo();
+    const update = options.check ? await checkForCliUpdate({ requested: true }) : undefined;
+    const command = update?.status === 'available' ? getCliUpdateCommand(install) : null;
+    const output = {
+      schemaVersion: 1,
+      version,
+      install,
+      ...(update
+        ? {
+            update: {
+              ...update,
+              command,
+              canSelfUpgrade:
+                update.status === 'available'
+                  ? canSelfUpgrade(install.location, process.cwd())
+                  : false,
+            },
+          }
+        : {}),
+    };
+
+    if (options.json) {
+      console.log(JSON.stringify(output, null, 2));
+      return;
+    }
+
+    console.log(buildVersionReportLines(version, install, update, command).join('\n'));
+  });
+
 // Apply global flags and telemetry before any command runs
 // Note: preAction receives (thisCommand, actionCommand) where:
 // - thisCommand: the command where hook was added (root program)
@@ -186,9 +216,17 @@ program.hook('preAction', async (thisCommand, actionCommand) => {
     process.env.NO_COLOR = '1';
   }
 
+  // `__complete` runs on every Tab press, with stderr sent to /dev/null by the
+  // generated scripts. Tracking it would hold each press open for the request,
+  // and the first-run notice would be marked seen without anyone reading it.
+  if (isTabCompletionRun(getCommandPath(actionCommand))) {
+    return;
+  }
+
   // Show first-run telemetry notice (if not seen). It's written to stderr, so it
   // never pollutes stdout — but --json runs still defer it (see isJsonRun) so the
   // very first invocation stays free of any incidental output on either stream.
+  const { maybeShowTelemetryNotice, trackCommand } = await import('../telemetry/index.js');
   await maybeShowTelemetryNotice({ silent: isJsonRun(actionCommand) });
 
   // Track command execution (use actionCommand to get the actual subcommand)
@@ -199,6 +237,12 @@ program.hook('preAction', async (thisCommand, actionCommand) => {
 
 // Shutdown telemetry after command completes
 program.hook('postAction', async (_thisCommand, actionCommand) => {
+  // Nothing to flush (preAction tracked nothing), and the tip is always
+  // deferred for completion runs, so skip loading either module.
+  if (isTabCompletionRun(getCommandPath(actionCommand))) {
+    return;
+  }
+
   // Show the first-run shell-completions tip (on stderr, so piped stdout stays
   // clean). postAction, not preAction: the tip trails the command's own output
   // instead of pushing an error message or `init`'s setup summary down the
@@ -206,35 +250,39 @@ program.hook('postAction', async (_thisCommand, actionCommand) => {
   // `openspec completion ...`, and a stderr that is not a terminal (agents and
   // pipes would otherwise silently burn the user's one-shot tip).
   try {
+    const { maybeShowCompletionTip } = await import('../core/completion-tip.js');
     await maybeShowCompletionTip({
       silent: shouldDeferCompletionTip(actionCommand, Boolean(process.stderr.isTTY)),
     });
   } finally {
     // The flush runs even if the hint throws: parse() is synchronous, so a
     // rejection here has no catch anywhere above it.
+    const { shutdown } = await import('../telemetry/index.js');
     await shutdown();
   }
 });
 
-const availableToolIds = AI_TOOLS
-  .filter((tool) => tool.skillsDir || tool.globalSkillsDir)
-  .map((tool) => tool.value);
-const toolAliasNote = Object.entries(TOOL_ID_ALIASES)
-  .map(([retired, current]) => `${retired} (now ${current})`)
-  .join(', ');
-const toolsOptionDescription = `Configure AI tools non-interactively. Use "all", "none", or a comma-separated list of: ${availableToolIds.join(', ')}. Also accepted: ${toolAliasNote}`;
+function initToolsHelp(): string {
+  const require = createRequire(import.meta.url);
+  const { AI_TOOLS, TOOL_ID_ALIASES } = require('../core/config.js') as typeof import('../core/config.js');
+  const ids = AI_TOOLS.map(tool => tool.value).join(', ');
+  const aliases = Object.entries(TOOL_ID_ALIASES).map(([old, id]) => `${old} (now ${id})`);
+  return `\nUse "all", "none", or a comma-separated list of: ${ids}. Also accepted: ${aliases.join(', ')}.`;
+}
 
 program
   .command('init [path]')
   .description('Initialize OpenSpec in your project')
-  .option('--tools <tools>', toolsOptionDescription)
+  .option('--tools <tools>', 'Configure all, none, or a comma-separated list of tool IDs')
+  .addHelpText('after', initToolsHelp)
   .option('--language <language>', 'Write new OpenSpec artifacts in this language')
-  .option('--force', 'Auto-cleanup legacy files without prompting')
+  .option('--force', 'Clean up legacy files and discard affected global skill edits without prompting')
   .option('--profile <profile>', 'Override global config profile (core or custom)')
   .option('--no-animation', 'Show a static welcome screen instead of the animated one')
   .option('--copilot-cloud', 'Set up GitHub Copilot cloud coding-agent files without prompting')
   .option('--no-copilot-cloud', 'Skip GitHub Copilot cloud coding-agent files without prompting')
-  .action(async (targetPath = '.', options?: { tools?: string; language?: string; force?: boolean; profile?: string; animation?: boolean; copilotCloud?: boolean }) => {
+  .option('--scope <scope>', 'Where the skills go: global (this machine, for every project) or project')
+  .action(async (targetPath = '.', options?: { tools?: string; language?: string; force?: boolean; profile?: string; animation?: boolean; copilotCloud?: boolean; scope?: string }) => {
     try {
       // Validate that the path is a valid directory
       const resolvedPath = path.resolve(targetPath);
@@ -263,10 +311,11 @@ program
         profile: options?.profile,
         animation: options?.animation,
         copilotCloud: options?.copilotCloud,
+        scope: options?.scope,
       });
       await initCommand.execute(targetPath);
     } catch (error) {
-      failWithError(error);
+      await failWithError(error);
       process.exit(1);
     }
   });
@@ -287,7 +336,7 @@ program
       });
       await initCommand.execute('.');
     } catch (error) {
-      failWithError(error);
+      await failWithError(error);
       process.exit(1);
     }
   });
@@ -295,9 +344,55 @@ program
 program
   .command('update [path]')
   .description('Update OpenSpec instruction files')
-  .option('--force', 'Force update even when tools are up to date')
-  .action(async (targetPath = '.', options?: { force?: boolean }) => {
+  .option('--force', 'Rewrite current skills and discard affected global skill edits without prompting')
+  .option('--dry-run', 'Report what the update would change without writing anything')
+  .option('--json', 'With --dry-run, print the planned changes as JSON')
+  .action(
+    async (
+      targetPath = '.',
+      options?: { force?: boolean; dryRun?: boolean; json?: boolean }
+    ) => {
     try {
+      if (options?.json && !options?.dryRun) {
+        console.error('--json is only available with --dry-run.');
+        process.exitCode = 1;
+        return;
+      }
+
+      // A dry run reports the plan and nothing else: no network check, no
+      // upgrade prompt, no output that would break --json. Its `asks` therefore
+      // excludes the CLI upgrade prompt below.
+      if (options?.dryRun) {
+        const [{ UpdateCommand }, { formatUpdatePlan }] = await Promise.all([
+          import('../core/update.js'),
+          import('../core/update-plan.js'),
+        ]);
+        const plan = await new UpdateCommand({
+          force: options?.force,
+          dryRun: true,
+        }).plan(targetPath);
+        console.log(options?.json ? JSON.stringify(plan, null, 2) : formatUpdatePlan(plan));
+        return;
+      }
+
+      const [
+        {
+          getInstallDir,
+          isSourceCheckout,
+          getAvailableCliUpdate,
+          shouldOfferUpgrade,
+          displayCliUpdateNote,
+          offerCliUpgrade,
+          rerunUpdateWithUpgradedCli,
+          displayUpgradeCommand,
+        },
+        { isInteractive },
+        { UpdateCommand },
+      ] = await Promise.all([
+        import('../core/version-check.js'),
+        import('../utils/interactive.js'),
+        import('../core/update.js'),
+      ]);
       const installDir = getInstallDir();
       // Running from a clone: the version is whatever the branch says, so any
       // upgrade advice would be noise. Decided before the request, so a
@@ -351,8 +446,36 @@ program
       } else if (latestVersion) {
         displayCliUpdateNote(latestVersion, targetPath);
       }
+
+      // Once per machine, a package-manager user hears the standalone install
+      // exists. Offered, never pushed; deferred when stderr is not a terminal.
+      const { maybeShowStandaloneTip } = await import('../core/standalone-tip.js');
+      await maybeShowStandaloneTip({ silent: !process.stderr.isTTY });
     } catch (error) {
-      failWithError(error);
+      // The --json dry run follows the agent contract: exactly one JSON
+      // document on stdout, even on failure.
+      // failWithError sets the exit code. Returning instead of process.exit()
+      // lets piped stdout drain - an exit can cut the JSON document short where
+      // pipes are asynchronous (macOS, Windows) - and keeps commander's
+      // postAction telemetry flush, as the upgrade paths above already do.
+      await failWithError(error, {
+        enabled: options?.dryRun && options?.json,
+        payload: { changes: [], notes: [], failures: [], asks: false },
+        fallbackCode: 'update_error',
+      });
+    }
+    }
+  );
+
+program
+  .command('install [version]')
+  .description('Install the standalone openspec, which runs without Node.js (latest release unless [version] is given)')
+  .action(async (version?: string) => {
+    try {
+      const { installStandalone } = await import('../commands/install-standalone.js');
+      await installStandalone({ version });
+    } catch (error) {
+      await failWithError(error);
       process.exit(1);
     }
   });
@@ -362,12 +485,21 @@ program
   .description('List items (changes by default). Use --specs to list specs.')
   .option('--specs', 'List specs instead of changes')
   .option('--changes', 'List changes explicitly (default)')
+  .option('--archived', 'Show only archived changes')
+  .option('--all', 'Show both active and archived changes')
   .option('--sort <order>', 'Sort order: "recent" (default) or "name"', 'recent')
   .option('--json', 'Output as JSON (for programmatic use)')
   .option('--store <id>', STORE_OPTION_DESCRIPTION)
   .addOption(hiddenStorePathOption())
-  .action(async (options?: { specs?: boolean; changes?: boolean; sort?: string; json?: boolean; store?: string; storePath?: string }) => {
+  .action(async (options?: { specs?: boolean; changes?: boolean; archived?: boolean; all?: boolean; sort?: string; json?: boolean; store?: string; storePath?: string }) => {
     try {
+      if (options?.specs && (options.archived || options.all)) {
+        throw new Error('--archived and --all can only be used when listing changes.');
+      }
+      const [{ resolveRootForCommand, toRootOutput }, { ListCommand }] = await Promise.all([
+        import('../core/root-selection.js'),
+        import('../core/list.js'),
+      ]);
       const root = await resolveRootForCommand(options ?? {}, {
         json: options?.json,
         failurePayload: options?.specs ? { specs: [], root: null } : { changes: [], root: null },
@@ -384,10 +516,12 @@ program
       await listCommand.execute(root.path, mode, {
         sort,
         json: options?.json,
+        archived: options?.archived,
+        all: options?.all,
         ...(options?.json ? { root: toRootOutput(root) } : {}),
       });
     } catch (error) {
-      failWithError(error, {
+      await failWithError(error, {
         enabled: options?.json,
         payload: options?.specs ? { specs: [], root: null } : { changes: [], root: null },
         fallbackCode: 'list_error',
@@ -406,6 +540,10 @@ program
       // Implicit cwd fallback stays enabled so `view` keeps accepting the same
       // directories as `list`/`status` — notably pre-config.yaml `openspec/`
       // dirs. ViewCommand still reports a missing openspec/ directory itself.
+      const [{ resolveRootForCommand }, { ViewCommand }] = await Promise.all([
+        import('../core/root-selection.js'),
+        import('../core/view.js'),
+      ]);
       const root = await resolveRootForCommand(options ?? {});
       if (!root) {
         return;
@@ -413,7 +551,7 @@ program
       const viewCommand = new ViewCommand();
       await viewCommand.execute(root.path);
     } catch (error) {
-      failWithError(error);
+      await failWithError(error);
       process.exit(1);
     }
   });
@@ -438,11 +576,11 @@ changeCmd
   .option('--no-interactive', 'Disable interactive prompts')
   .action(async (changeName?: string, options?: { json?: boolean; requirementsOnly?: boolean; deltasOnly?: boolean; diff?: boolean; noInteractive?: boolean }) => {
     try {
+      const { ChangeCommand } = await import('../commands/change.js');
       const changeCommand = new ChangeCommand();
       await changeCommand.show(changeName, options);
     } catch (error) {
-      console.error(`Error: ${(error as Error).message}`);
-      process.exitCode = 1;
+      await failChangeCommand(error, options?.json);
     }
   });
 
@@ -454,6 +592,7 @@ changeCmd
   .action(async (options?: { json?: boolean; long?: boolean }) => {
     try {
       console.error('Warning: "openspec change list" is deprecated. Use "openspec list".');
+      const { ChangeCommand } = await import('../commands/change.js');
       const changeCommand = new ChangeCommand();
       await changeCommand.list(options);
     } catch (error) {
@@ -470,6 +609,7 @@ changeCmd
   .option('--no-interactive', 'Disable interactive prompts')
   .action(async (changeName?: string, options?: { strict?: boolean; json?: boolean; noInteractive?: boolean }) => {
     try {
+      const { ChangeCommand } = await import('../commands/change.js');
       const changeCommand = new ChangeCommand();
       // validate() already sets process.exitCode, and Node honours it at
       // natural exit. Calling process.exit() here would skip commander's
@@ -478,14 +618,17 @@ changeCmd
       // a routine outcome, not an error: a change that fails validation.
       await changeCommand.validate(changeName, options);
     } catch (error) {
-      console.error(`Error: ${(error as Error).message}`);
-      process.exitCode = 1;
+      await failChangeCommand(error, options?.json);
     }
   });
 
 program
   .command('archive [change-name]')
   .description('Archive a completed change and update main specs')
+  .addHelpText(
+    'after',
+    "\nWhen working with an AI agent, use the archive skill. The CLI's deterministic spec merge is in maintenance mode. Existing CLI workflows remain supported.\nSee https://github.com/Fission-AI/OpenSpec/issues/2033."
+  )
   .option('-y, --yes', 'Skip confirmation prompts')
   .option('--skip-specs', 'Skip spec update operations (useful for infrastructure, tooling, or doc-only changes)')
   .option('--no-validate', 'Skip validation (not recommended, requires confirmation)')
@@ -494,38 +637,19 @@ program
   .addOption(hiddenStorePathOption())
   .action(async (changeName?: string, options?: ArchiveOptions) => {
     try {
+      const { ArchiveCommand } = await import('../core/archive.js');
       const archiveCommand = new ArchiveCommand();
-
-      // Load plugins if configured
-      const projectRoot = path.resolve('.');
-      const config = readProjectConfig(projectRoot);
-      let plugins;
-      if (config?.plugins && config.plugins.length > 0) {
-        try {
-          const loaded = loadPlugins(projectRoot, config.plugins);
-          const validated = validateAllPluginConfigs(loaded, config.plugin_config as Record<string, unknown> | undefined);
-          if (validated.errors.length > 0) {
-            for (const err of validated.errors) {
-              console.warn(`Plugin config: ${err}`);
-            }
-          }
-          plugins = validated.plugins;
-        } catch (err) {
-          console.warn(`Plugin loading failed: ${(err as Error).message}`);
-        }
-      }
-
-      await archiveCommand.execute(changeName, { ...options, plugins, schema: config?.schema });
+      await archiveCommand.execute(changeName, options);
     } catch (error) {
-      failWithError(error);
+      await failWithError(error);
       process.exit(1);
     }
   });
 
 registerSpecCommand(program);
 registerConfigCommand(program);
+registerPresetCommand(program);
 registerSchemaCommand(program);
-registerPluginCommand(program);
 registerStoreCommand(program);
 registerDoctorCommand(program);
 registerContextCommand(program);
@@ -539,6 +663,7 @@ program
   .option('--changes', 'Validate all changes')
   .option('--specs', 'Validate all specs')
   .option('--archived', 'Validate that archived changes have all tasks completed (for pre-commit linting)')
+  .option('--report <full|findings>', 'Select bulk report content: full|findings; combine with --json for JSON')
   .option('--type <type>', 'Specify item type when ambiguous: change|spec')
   .option('--strict', 'Enable strict validation mode')
   .option('--json', 'Output validation results as JSON')
@@ -546,12 +671,13 @@ program
   .option('--no-interactive', 'Disable interactive prompts')
   .option('--store <id>', STORE_OPTION_DESCRIPTION)
   .addOption(hiddenStorePathOption())
-  .action(async (itemName?: string, options?: { all?: boolean; changes?: boolean; specs?: boolean; archived?: boolean; type?: string; strict?: boolean; json?: boolean; noInteractive?: boolean; concurrency?: string; store?: string; storePath?: string }) => {
+  .action(async (itemName?: string, options?: { all?: boolean; changes?: boolean; specs?: boolean; archived?: boolean; report?: string; type?: string; strict?: boolean; json?: boolean; noInteractive?: boolean; concurrency?: string; store?: string; storePath?: string }) => {
     try {
+      const { ValidateCommand } = await import('../commands/validate.js');
       const validateCommand = new ValidateCommand();
       await validateCommand.execute(itemName, options);
     } catch (error) {
-      failWithError(error, { enabled: options?.json, fallbackCode: 'validate_error' });
+      await failWithError(error, { enabled: options?.json, fallbackCode: 'validate_error' });
       process.exit(1);
     }
   });
@@ -579,10 +705,11 @@ program
   .allowUnknownOption(true)
   .action(async (itemName?: string, options?: { json?: boolean; type?: string; noInteractive?: boolean; [k: string]: any }) => {
     try {
+      const { ShowCommand } = await import('../commands/show.js');
       const showCommand = new ShowCommand();
       await showCommand.execute(itemName, options ?? {});
     } catch (error) {
-      failWithError(error, { enabled: options?.json, fallbackCode: 'show_error' });
+      await failWithError(error, { enabled: options?.json, fallbackCode: 'show_error' });
       process.exit(1);
     }
   });
@@ -594,10 +721,11 @@ program
   .option('--body <text>', 'Detailed description for the feedback')
   .action(async (message: string, options?: { body?: string }) => {
     try {
+      const { FeedbackCommand } = await import('../commands/feedback.js');
       const feedbackCommand = new FeedbackCommand();
       await feedbackCommand.execute(message, options);
     } catch (error) {
-      failWithError(error);
+      await failWithError(error);
       process.exit(1);
     }
   });
@@ -612,10 +740,11 @@ completionCmd
   .description('Generate completion script for a shell (outputs to stdout)')
   .action(async (shell?: string) => {
     try {
+      const { CompletionCommand } = await import('../commands/completion.js');
       const completionCommand = new CompletionCommand();
       await completionCommand.generate({ shell });
     } catch (error) {
-      failWithError(error);
+      await failWithError(error);
       process.exit(1);
     }
   });
@@ -626,10 +755,11 @@ completionCmd
   .option('--verbose', 'Show detailed installation output')
   .action(async (shell?: string, options?: { verbose?: boolean }) => {
     try {
+      const { CompletionCommand } = await import('../commands/completion.js');
       const completionCommand = new CompletionCommand();
       await completionCommand.install({ shell, verbose: options?.verbose });
     } catch (error) {
-      failWithError(error);
+      await failWithError(error);
       process.exit(1);
     }
   });
@@ -640,10 +770,11 @@ completionCmd
   .option('-y, --yes', 'Skip confirmation prompts')
   .action(async (shell?: string, options?: { yes?: boolean }) => {
     try {
+      const { CompletionCommand } = await import('../commands/completion.js');
       const completionCommand = new CompletionCommand();
       await completionCommand.uninstall({ shell, yes: options?.yes });
     } catch (error) {
-      failWithError(error);
+      await failWithError(error);
       process.exit(1);
     }
   });
@@ -654,6 +785,7 @@ program
   .description('Output completion data in machine-readable format (internal use)')
   .action(async (type: string) => {
     try {
+      const { CompletionCommand } = await import('../commands/completion.js');
       const completionCommand = new CompletionCommand();
       await completionCommand.complete({ type });
     } catch (error) {
@@ -678,13 +810,16 @@ program
   .addOption(hiddenStorePathOption())
   .action(async (options: StatusOptions) => {
     try {
+      const { statusCommand } = await import('../commands/workflow/status.js');
       await statusCommand(options);
     } catch (error) {
-      failWithError(error, {
+      await failWithError(error, {
         enabled: options.json,
         // The batch null-shape; the single-change failure shape is
         // pre-existing contract and stays payload-free.
-        payload: options.all ? BATCH_STATUS_FAILURE_PAYLOAD : undefined,
+        payload: options.all
+          ? (await import('../commands/workflow/status.js')).BATCH_STATUS_FAILURE_PAYLOAD
+          : undefined,
         fallbackCode: 'change_error',
       });
       process.exit(1);
@@ -694,38 +829,67 @@ program
 // Instructions command
 program
   .command('instructions [artifact]')
-  .description('Output enriched instructions for artifacts, apply, or archive')
+  .description('Output enriched instructions for artifacts, create, apply, or archive')
   .option('--change <id>', 'Change name')
   .option('--schema <name>', 'Schema override (auto-detected from config.yaml)')
+  .option('--preset <name>', 'Linked preset to use, for create (default: the first linked preset)')
   .option('--json', 'Output as JSON')
-  .option('--subagents', 'Use subagent orchestration mode (mutually exclusive with --teams and --sequential)')
-  .option('--teams', 'Use team orchestration mode (mutually exclusive with --subagents and --sequential)')
-  .option('--sequential', 'Use sequential orchestration mode (mutually exclusive with --teams and --subagents)')
   .option('--store <id>', STORE_OPTION_DESCRIPTION)
   .addOption(hiddenStorePathOption())
-  .action(async (artifactId: string | undefined, options: InstructionsOptions & { subagents?: boolean; teams?: boolean; sequential?: boolean }) => {
-
+  .action(async (artifactId: string | undefined, options: InstructionsOptions) => {
     try {
-      // Validate mutually exclusive flags
-      const modeFlags = [options.subagents, options.teams, options.sequential].filter(Boolean).length;
-      if (modeFlags > 1) {
-        throw new Error('--subagents, --teams, and --sequential are mutually exclusive. Use only one.');
-      }
-
+      const {
+        applyInstructionsCommand,
+        archiveInstructionsCommand,
+        createInstructionsCommand,
+        instructionsCommand,
+      } = await import('../commands/workflow/instructions.js');
       // Workflow instruction surfaces are reserved command branches, not artifacts.
-      if (artifactId === 'apply') {
-        const orchestrationMode = options.subagents ? 'subagents' as const
-          : options.teams ? 'teams' as const
-          : options.sequential ? 'sequential' as const
-          : undefined;
-        await applyInstructionsCommand({ ...options, orchestrationMode });
+      // `create` takes no --change, so with that flag it stays an artifact read
+      // (custom schemas may define an artifact named `create`).
+      const isCreate = artifactId === 'create' && !options.change;
+      if (options.preset !== undefined && !isCreate) {
+        throw new Error(
+          '--preset works only with: openspec instructions create. A change already has its preset or schema.'
+        );
+      }
+      if (isCreate) {
+        await createInstructionsCommand(options);
+      } else if (artifactId === 'apply') {
+        await applyInstructionsCommand(options);
       } else if (artifactId === 'archive') {
         await archiveInstructionsCommand(options);
       } else {
         await instructionsCommand(artifactId, options);
       }
     } catch (error) {
-      failWithError(error, { enabled: options.json, fallbackCode: 'change_error' });
+      await failWithError(error, { enabled: options.json, fallbackCode: 'change_error' });
+      process.exit(1);
+    }
+  });
+
+// Lifecycle command group
+const lifecycleCmd = program
+  .command('lifecycle')
+  .description('Inspect lifecycle actions configured for workflow hooks');
+
+lifecycleCmd
+  .command('actions')
+  .description('List lifecycle actions by hook (read-only; runs nothing)')
+  .option('--at <hook>', 'Show the actions for one hook, in trigger order')
+  .option('--json', 'Output as JSON')
+  .option('--store <id>', STORE_OPTION_DESCRIPTION)
+  .addOption(hiddenStorePathOption())
+  .action(async (options: LifecycleActionsOptions) => {
+    try {
+      const { lifecycleActionsCommand } = await import('../commands/lifecycle.js');
+      await lifecycleActionsCommand(options);
+    } catch (error) {
+      await failWithError(error, {
+        enabled: options.json,
+        payload: options.at !== undefined ? { hook: options.at } : undefined,
+        fallbackCode: 'lifecycle_error',
+      });
       process.exit(1);
     }
   });
@@ -738,9 +902,10 @@ program
   .option('--json', 'Output as JSON mapping artifact IDs to template paths')
   .action(async (options: TemplatesOptions) => {
     try {
+      const { templatesCommand } = await import('../commands/workflow/templates.js');
       await templatesCommand(options);
     } catch (error) {
-      failWithError(error);
+      await failWithError(error);
       process.exit(1);
     }
   });
@@ -754,9 +919,10 @@ program
   .addOption(hiddenStorePathOption())
   .action(async (options: SchemasOptions) => {
     try {
+      const { schemasCommand } = await import('../commands/workflow/schemas.js');
       await schemasCommand(options);
     } catch (error) {
-      failWithError(error, {
+      await failWithError(error, {
         enabled: options.json,
         payload: { schemas: [], root: null },
         fallbackCode: 'schemas_error',
@@ -773,8 +939,8 @@ newCmd
   .description('Create a new change directory')
   .option('--description <text>', 'Description to add to README.md')
   .option('--goal <text>', 'Optional goal metadata to store with the change')
-  .option('--schema <name>', `Workflow schema to use (default: ${DEFAULT_SCHEMA})`)
-  .option('--class <class>', 'Change class for gate profile routing: feature, single-cap, infra, hotfix (default: feature)')
+  .option('--preset <name>', 'Linked preset to use (default: the first linked preset)')
+  .option('--schema <name>', `Workflow schema to use, with no preset (default: ${DEFAULT_SCHEMA})`)
   .option('--json', 'Output as JSON')
   .option('--store <id>', STORE_OPTION_DESCRIPTION)
   .addOption(hiddenStorePathOption())
@@ -784,148 +950,10 @@ newCmd
   .addOption(new Option('--areas <names>', 'No longer supported').hideHelp())
   .action(async (name: string, options: NewChangeOptions) => {
     try {
+      const { newChangeCommand } = await import('../commands/workflow/new-change.js');
       await newChangeCommand(name, options);
     } catch (error) {
-      failWithError(error);
-      process.exit(1);
-    }
-  });
-
-// Gate command group
-const gateCmd = program.command('gate').description('Quality gate operations');
-
-gateCmd
-  .command('check')
-  .description('Run quality gate checks for a change')
-  .option('--change <name>', 'Change name')
-  .option('--phase <phase>', 'Gate phase: pre or post')
-  .option('--json', 'Output as JSON')
-  .action(async (options: { change?: string; phase?: string; json?: boolean }) => {
-    try {
-      const gateCommand = new GateCommand();
-      await gateCommand.execute(options);
-    } catch (error) {
-      console.log();
-      ora().fail(`Error: ${(error as Error).message}`);
-      process.exit(1);
-    }
-  });
-
-gateCmd
-  .command('resolve')
-  .description('Resolve a pending gate with PASS or FAIL result')
-  .option('--change <name>', 'Change name')
-  .option('--id <gate-id>', 'Gate ID to resolve')
-  .option('--result <result>', 'PASS or FAIL')
-  .option('--details <json>', 'Optional JSON details')
-  .action(async (options: { change?: string; id?: string; result?: string; details?: string }) => {
-    try {
-      const gateCommand = new GateCommand();
-      await gateCommand.resolveGate(options);
-    } catch (error) {
-      console.log();
-      ora().fail(`Error: ${(error as Error).message}`);
-      process.exit(1);
-    }
-  });
-
-// HTML viewer command
-program
-  .command('html <change-name>')
-  .description('Render a change\'s artifacts to a self-contained spec-viewer.html')
-  .option('--open', 'Open the generated file with the platform default opener')
-  .option('--out <path>', 'Write the HTML to this path instead of the change directory')
-  .option(
-    '--artifact-body',
-    'Emit a wrapper-free HTML fragment for publishing as an Artifact (mutually exclusive with --open)'
-  )
-  .action(async (changeName: string, options?: { open?: boolean; out?: string; artifactBody?: boolean }) => {
-    try {
-      const htmlCommand = new HtmlCommand();
-      const outPath = await htmlCommand.execute(changeName, options ?? {});
-      console.log(outPath);
-    } catch (error) {
-      failWithError(error);
-      process.exit(1);
-    }
-  });
-
-// Run command group
-const runCmd = program.command('run').description('Pipeline runner for phase execution');
-
-runCmd
-  .command('start')
-  .description('Start a pipeline phase: execute pre-hooks and pre-gates')
-  .option('--change <name>', 'Change name')
-  .option('--phase <phase>', 'Phase: propose, apply, verify, or archive')
-  .option('--session <id>', 'Session ID (auto-generated if not provided)')
-  .option('--json', 'Output as JSON')
-  .action(async (options: { change?: string; phase?: string; session?: string; json?: boolean }) => {
-    try {
-      const runCommand = new RunCommand();
-      await runCommand.startAction(options);
-    } catch (error) {
-      console.log();
-      ora().fail(`Error: ${(error as Error).message}`);
-      process.exit(1);
-    }
-  });
-
-runCmd
-  .command('complete')
-  .description('Complete a pipeline phase: execute post-gates and post-hooks')
-  .option('--change <name>', 'Change name')
-  .option('--phase <phase>', 'Phase: propose, apply, verify, or archive')
-  .option('--gate-profile <profile>', 'Override gate profile: feature, single-cap, infra, hotfix')
-  .option('--json', 'Output as JSON')
-  .action(async (options: { change?: string; phase?: string; gateProfile?: string; json?: boolean }) => {
-    try {
-      const runCommand = new RunCommand();
-      await runCommand.completeAction(options);
-    } catch (error) {
-      console.log();
-      ora().fail(`Error: ${(error as Error).message}`);
-      process.exit(1);
-    }
-  });
-
-// Waiver command group
-const waiverCmd = program.command('waiver').description('Manage gate waivers');
-
-waiverCmd
-  .command('list')
-  .description('List all active waivers across changes')
-  .option('--json', 'Output as JSON')
-  .option('--all', 'Include expired waivers')
-  .action(async (options: { json?: boolean; all?: boolean }) => {
-    try {
-      const { listWaivers } = await import('../core/waiver.js');
-      const { getChangesDir } = await import('../utils/change-utils.js');
-      const changesDir = getChangesDir(process.cwd());
-      const waivers = listWaivers(changesDir);
-      const filtered = options.all ? waivers : waivers.filter((w) => !w.expired);
-
-      if (options.json) {
-        console.log(JSON.stringify(filtered, null, 2));
-      } else {
-        if (filtered.length === 0) {
-          console.log('No active waivers found.');
-        } else {
-          console.log('Active waivers:\n');
-          for (const entry of filtered) {
-            const status = entry.expired ? ' [EXPIRED]' : '';
-            console.log(`  ${entry.changeName}${status}`);
-            console.log(`    Reason:   ${entry.waiver.reason}`);
-            console.log(`    Approver: ${entry.waiver.approver}`);
-            console.log(`    Expiry:   ${entry.waiver.expiry}`);
-            console.log(`    Ticket:   ${entry.waiver.ticket}`);
-            console.log();
-          }
-        }
-      }
-    } catch (error) {
-      console.log();
-      ora().fail(`Error: ${(error as Error).message}`);
+      await failWithError(error);
       process.exit(1);
     }
   });

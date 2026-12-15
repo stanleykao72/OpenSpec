@@ -6,12 +6,18 @@ import { Validator } from '../core/validation/validator.js';
 import { VALIDATION_MESSAGES } from '../core/validation/constants.js';
 import { ChangeParser } from '../core/parsers/change-parser.js';
 import { Change, Delta } from '../core/schemas/index.js';
+import { prepareLinkedPresets } from '../core/presets/project.js';
 import type { RootOutput } from '../core/root-selection.js';
+import { loadChangePreset } from '../utils/change-metadata.js';
 import { isInteractive } from '../utils/interactive.js';
 import { getActiveChangeIds } from '../utils/item-discovery.js';
-import { getChangesDir } from '../utils/change-utils.js';
+import {
+  describeNestedChange,
+  findNestedChangesIn,
+} from '../utils/nested-change.js';
 import { getTaskProgressForChange } from '../utils/task-progress.js';
 import { FileSystemUtils } from '../utils/file-system.js';
+import { assertDiscoveredSpecFile } from '../utils/spec-path-containment.js';
 import { discoverSpecFiles } from '../utils/spec-discovery.js';
 import {
   foldRequirementName,
@@ -70,13 +76,24 @@ export class ChangeCommand {
   }
 
   private getChangesPath(): string {
-    return getChangesDir(this.rootPath ?? process.cwd());
+    return path.join(this.rootPath ?? process.cwd(), 'openspec', 'changes');
   }
 
   // Main specs resolve against the same root as changes, so `--diff` reads the
   // selected store's specs rather than whatever sits under the cwd.
   private getSpecsPath(): string {
     return path.join(this.rootPath ?? process.cwd(), 'openspec', 'specs');
+  }
+
+  /** Gets linked presets ready. Root-aware callers already have. */
+  private async preparePresets(json?: boolean): Promise<void> {
+    if (this.rootPath === undefined) {
+      await prepareLinkedPresets(process.cwd(), (repo) => {
+        if (!json) {
+          console.error(`Downloading the preset collection ${repo}...`);
+        }
+      });
+    }
   }
 
   /**
@@ -88,6 +105,7 @@ export class ChangeCommand {
    *   appended in text mode and attached to MODIFIED deltas in JSON mode
    */
   async show(changeName?: string, options?: { json?: boolean; requirementsOnly?: boolean; deltasOnly?: boolean; diff?: boolean; noInteractive?: boolean; rootOutput?: RootOutput }): Promise<void> {
+    await this.preparePresets(options?.json);
     const changesPath = this.getChangesPath();
 
     if (!changeName) {
@@ -119,6 +137,7 @@ export class ChangeCommand {
     if (!isChangeDirectoryName(changesPath, changeDir)) {
       throw new Error(`Change "${changeName}" not found at ${proposalPath}`);
     }
+    loadChangePreset(changeDir, this.rootPath ?? process.cwd());
 
     try {
       await fs.access(proposalPath);
@@ -134,6 +153,13 @@ export class ChangeCommand {
         .then((stats) => stats.isDirectory())
         .catch(() => false);
       if (isChangeDirectory) {
+        // A folder holding nested change directories has no proposal of its
+        // own and never will; pointing at `status --change` would send the
+        // user down a second dead end (#1846).
+        const nested = await findNestedChangesIn(changesPath, changeName);
+        if (nested) {
+          throw new Error(describeNestedChange(nested));
+        }
         throw new Error(
           `Change "${changeName}" has no proposal.md yet. ` +
             `Run "openspec status --change ${changeName}" to see which artifact comes next.`
@@ -207,7 +233,7 @@ export class ChangeCommand {
       const mainSpecPath = path.join(mainSpecsDir, ...capability.split('/'), 'spec.md');
       let mainContent: string | null = null;
       try {
-        FileSystemUtils.assertPathWithin(mainSpecsDir, mainSpecPath);
+        assertDiscoveredSpecFile(mainSpecsDir, mainSpecPath);
         mainContent = await fs.readFile(mainSpecPath, 'utf-8');
       } catch (error) {
         if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') throw error;
@@ -412,7 +438,7 @@ export class ChangeCommand {
    * - JSON: array of { id, title, deltaCount, taskStatus }, sorted by id
    */
   async list(options?: { json?: boolean; long?: boolean }): Promise<void> {
-    const changesPath = getChangesDir(process.cwd());
+    const changesPath = path.join(process.cwd(), 'openspec', 'changes');
     
     // Same directory-based resolution as `openspec list`, the command this
     // deprecated alias points users at. Every output path below already
@@ -497,7 +523,8 @@ export class ChangeCommand {
   }
 
   async validate(changeName?: string, options?: { strict?: boolean; json?: boolean; noInteractive?: boolean }): Promise<void> {
-    const changesPath = getChangesDir(process.cwd());
+    await this.preparePresets(options?.json);
+    const changesPath = path.join(process.cwd(), 'openspec', 'changes');
     
     if (!changeName) {
       const canPrompt = isInteractive(options);
@@ -530,7 +557,8 @@ export class ChangeCommand {
     } catch {
       throw new Error(`Change "${changeName}" not found at ${changeDir}`);
     }
-    
+    loadChangePreset(changeDir, process.cwd());
+
     const validator = new Validator(options?.strict || false);
     const report = await validator.validateChangeDeltaSpecs(changeDir, {
       // Derived from changesPath so the main specs come from the same root the
@@ -546,11 +574,12 @@ export class ChangeCommand {
         console.log(`Change "${changeName}" is valid`);
       } else {
         console.error(`Change "${changeName}" has issues`);
-        report.issues.forEach(issue => {
-          const label = issue.level === 'ERROR' ? 'ERROR' : 'WARNING';
-          const prefix = issue.level === 'ERROR' ? '✗' : '⚠';
-          console.error(`${prefix} [${label}] ${issue.path}: ${issue.message}`);
-        });
+      }
+      report.issues.forEach(issue => {
+        const prefix = issue.level === 'ERROR' ? '✗' : issue.level === 'WARNING' ? '⚠' : 'ℹ';
+        console.error(`${prefix} [${issue.level}] ${issue.path}: ${issue.message}`);
+      });
+      if (!report.valid) {
         // Next steps footer to guide fixing issues
         this.printNextSteps(report.issues);
         if (!options?.json) {
@@ -562,7 +591,10 @@ export class ChangeCommand {
 
   private extractTitle(content: string, changeName: string): string {
     const match = content.match(/^#\s+(?:Change:\s+)?(.+)$/im);
-    return match ? match[1].trim() : changeName;
+    const title = match?.[1].trim();
+    // The packaged template opens every proposal with a bare `# Proposal`,
+    // which names the document rather than the change.
+    return title && title.toLowerCase() !== 'proposal' ? title : changeName;
   }
 
   private printNextSteps(issues: Array<{ message: string }> = []): void {
@@ -577,9 +609,9 @@ export class ChangeCommand {
     );
     if (conflictIssue) {
       bullets.push('- This change declares skip_specs (no spec deltas): delete the files under specs/, or remove skip_specs from .openspec.yaml if requirements do change');
-      bullets.push('- skip_specs is only honored when .openspec.yaml is valid change metadata (schema: <name> is required)');
+      bullets.push('- skip_specs is only honored when .openspec.yaml is valid change metadata (it needs a known schema or a linked preset)');
     } else if (invalidMarkerIssue) {
-      bullets.push('- Fix .openspec.yaml so the skip_specs marker can be honored (schema: <name> is required)');
+      bullets.push('- Fix .openspec.yaml so the skip_specs marker can be honored (it needs a known schema or a linked preset)');
       bullets.push('- Or remove skip_specs from .openspec.yaml and add delta specs instead');
     } else {
       bullets.push('- Ensure change has deltas in specs/: use headers ## ADDED/MODIFIED/REMOVED/RENAMED Requirements');

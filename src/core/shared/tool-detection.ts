@@ -5,33 +5,27 @@
  */
 
 import path from 'path';
-import * as fs from 'fs';
-import { AI_TOOLS, OPENSPEC_SKILL_NAMES } from '../config.js';
-import { CommandAdapterRegistry, generateCommands } from '../command-generation/index.js';
+import { AI_TOOLS, agentsByProjectFolder, installerAgent, OPENSPEC_SKILL_NAMES, type AIToolOption } from '../config.js';
+import { CommandAdapterRegistry } from '../command-generation/index.js';
+import { hasLegacySkills, readSkillToolList, isToolListed, readListedToolsWithOwnFiles } from '../shared-skill-target.js';
 import {
-  loadProjectOverlays,
-  getOverlaidCommandContents,
-  type WorkflowOverlays,
-} from './overlay-generation.js';
-import { getGlobalConfig } from '../global-config.js';
-import { getProfileWorkflows, ALL_WORKFLOWS } from '../profiles.js';
-import {
-  isSharedSkillTargetActive,
-  hasLegacySkills,
-  readSharedSkillTarget,
-  reconcileSharedSkillTargets,
-} from '../shared-skill-target.js';
-import {
-  shouldGenerateCommandsForTool,
-  shouldGenerateSkillsForTool,
   resolveCommandSurfaceCapability,
 } from '../command-surface.js';
 import {
   getSkillCapableTools,
-  hasGlobalSkillTarget,
+  resolveFormerOwnSkillsDir,
+  resolveSharedSkillsDir,
+  resolveSkillLinkDir,
   resolveToolSkillsDir,
   toolSupportsSkills,
+  usesSharedSkills,
+  type SkillCapableTool,
 } from './skill-paths.js';
+import { DISK_VIEW, type FileView } from '../file-view.js';
+import { classifySkillLinkSpot, isCheckedOutLink } from './skill-links.js';
+import { normalizeGeneratedContent } from './generated-fingerprint.js';
+import { expectedSkillContents, projectSkillText } from '../skill-installer.js';
+import { FileSystemUtils } from '../../utils/file-system.js';
 
 /**
  * Names of skill directories created by openspec init.
@@ -83,52 +77,14 @@ export interface ToolVersionStatus {
   /** Whether the tool has any skills or commands configured */
   configured: boolean;
   /**
-   * The generatedBy version recorded in the tool's skill files. For a tool that
-   * has commands but no skills, the current version when the command files match
-   * what would be generated now. Null when neither says the files are current.
+   * The version of the tool's skill files: the generatedBy line one records,
+   * or the current version for a shared skill that is this version's
+   * published text (which carries no such line). Null when no skill says the
+   * files are current (a commands-only install never is).
    */
   generatedByVersion: string | null;
-  /**
-   * Whether the tool's skills were rendered with different plugin overlays
-   * than the project now has (overlay content or supersedes changed, a plugin
-   * added or removed, or overlays that no longer resolve).
-   */
-  overlaysChanged: boolean;
-  /**
-   * For a global skill target (shared by every project, e.g. ~/.minimax/skills):
-   * its skills were last rendered with other plugin overlays than this
-   * project's. Informational only: it does not set needsUpdate, since each
-   * project would otherwise re-render the shared skills for itself.
-   */
-  globalOverlaysDiffer: boolean;
-  /** Whether the tool needs updating (version mismatch, missing, or overlays changed) */
+  /** Whether the tool needs updating (version mismatch or missing) */
   needsUpdate: boolean;
-}
-
-/**
- * Options shared by the up-to-date checks.
- */
-export interface ToolStatusOptions {
-  workflows?: readonly string[];
-  /**
-   * The project's resolved overlays, when the caller already has them (update
-   * passes the ones it will render with). Resolved once per call otherwise.
-   */
-  overlays?: WorkflowOverlays;
-}
-
-/**
- * The project's overlays for an up-to-date check, or null when they cannot be
- * resolved (unloadable plugin, invalid overlay): then nothing is current and
- * `update` reports the error.
- */
-function overlaysForDetection(projectRoot: string, options?: ToolStatusOptions): WorkflowOverlays | null {
-  if (options?.overlays) return options.overlays;
-  try {
-    return loadProjectOverlays(projectRoot);
-  } catch {
-    return null;
-  }
 }
 
 /**
@@ -139,28 +95,81 @@ export function getToolsWithSkillsDir(): string[] {
 }
 
 /**
+ * Whether a tool listed in `.agents/skills/.openspec-target` is still set up.
+ * A tool OpenSpec gave files of its own (commands, or links) is listed with
+ * `own-files` and stays set up only while some remain: deleting its folder
+ * removes it. A tool with none (a skills-only tool that reads the shared
+ * folder) has only the list to record it.
+ */
+export function isListedToolPresent(projectRoot: string, toolId: string, view: FileView = DISK_VIEW): boolean {
+  const tool = AI_TOOLS.find((t) => t.value === toolId);
+  if (!tool || !usesSharedSkills(tool) || !isToolListed(projectRoot, toolId, view)) return false;
+  if (!readListedToolsWithOwnFiles(projectRoot, view).has(toolId)) return true;
+  if (toolHasAnyConfiguredCommand(projectRoot, toolId, view)) return true;
+  const linkDir = resolveSkillLinkDir(projectRoot, tool) ?? resolveFormerOwnSkillsDir(projectRoot, tool);
+  return (
+    (linkDir !== undefined && OPENSPEC_SKILL_NAMES.some((name) => view.exists(path.join(linkDir, name, 'SKILL.md')))) ||
+    hasSkillLinks(projectRoot, tool, view)
+  );
+}
+
+/**
+ * Whether a linked tool's own folder still holds OpenSpec's links to the
+ * shared copy, even ones that point nowhere now (`.agents/` deleted, or
+ * gitignored in this clone), or what git checks a link out as without link
+ * support (a small file holding its target). Either way the tool is set up,
+ * and update rebuilds what the links need.
+ */
+export function hasSkillLinks(projectRoot: string, tool: AIToolOption, view: FileView = DISK_VIEW): boolean {
+  const linkDir = resolveSkillLinkDir(projectRoot, tool);
+  if (!linkDir) return false;
+  const sharedDir = resolveSharedSkillsDir(projectRoot);
+  return OPENSPEC_SKILL_NAMES.some((name) => {
+    const spot = path.join(linkDir, name);
+    const target = path.join(sharedDir, name);
+    const linked = view.linkTarget?.(spot);
+    if (linked !== undefined) return classifySkillLinkSpot(spot, target, [], view) === 'link';
+    return view.exists(spot) && !view.isDirectory(spot) && isCheckedOutLink(spot, target, view);
+  });
+}
+
+/**
+ * Where a tool's OpenSpec skills can be found, most current first. A tool that
+ * shares `.agents/skills` owns what is there only when it is listed as set up;
+ * its own folder holds a pre-2.0 copy or, for a linked tool, its links; then
+ * any former root.
+ */
+function skillDirsForTool(projectRoot: string, tool: SkillCapableTool, view: FileView): string[] {
+  const legacy = (tool.legacySkillsDirs ?? []).map((root) => path.join(projectRoot, root, 'skills'));
+  if (!usesSharedSkills(tool)) return [resolveToolSkillsDir(projectRoot, tool), ...legacy];
+  const own = resolveFormerOwnSkillsDir(projectRoot, tool);
+  const target = resolveSkillLinkDir(projectRoot, tool);
+  return [
+    ...(target ? [target] : []),
+    ...(isListedToolPresent(projectRoot, tool.value, view) ? [resolveSharedSkillsDir(projectRoot)] : []),
+    ...(own && own !== target ? [own] : []),
+    ...legacy,
+  ];
+}
+
+/**
  * Checks which skill files exist for a tool.
  */
-export function getToolSkillStatus(projectRoot: string, toolId: string): ToolSkillStatus {
+export function getToolSkillStatus(
+  projectRoot: string,
+  toolId: string,
+  view: FileView = DISK_VIEW
+): ToolSkillStatus {
   const tool = AI_TOOLS.find((t) => t.value === toolId);
   if (!tool || !toolSupportsSkills(tool)) {
     return { configured: false, fullyConfigured: false, skillCount: 0 };
   }
-  if (tool.skillsDir && !isSharedSkillTargetActive(projectRoot, toolId)) {
-    return { configured: false, fullyConfigured: false, skillCount: 0 };
-  }
-
-  const skillsDirs = [
-    resolveToolSkillsDir(projectRoot, tool),
-    ...(tool.legacySkillsDirs ?? []).map((root) =>
-      path.join(projectRoot, root, 'skills')
-    ),
-  ];
+  const skillsDirs = skillDirsForTool(projectRoot, tool, view);
   let skillCount = 0;
 
   for (const skillName of SKILL_NAMES) {
     if (skillsDirs.some((skillsDir) =>
-      fs.existsSync(path.join(skillsDir, skillName, 'SKILL.md'))
+      view.exists(path.join(skillsDir, skillName, 'SKILL.md'))
     )) {
       skillCount++;
     }
@@ -176,14 +185,18 @@ export function getToolSkillStatus(projectRoot: string, toolId: string): ToolSki
 /**
  * Checks whether a tool has at least one generated OpenSpec command file.
  */
-export function toolHasAnyConfiguredCommand(projectPath: string, toolId: string): boolean {
+export function toolHasAnyConfiguredCommand(
+  projectPath: string,
+  toolId: string,
+  view: FileView = DISK_VIEW
+): boolean {
   const adapter = CommandAdapterRegistry.get(toolId);
   if (!adapter) return false;
 
   for (const commandId of COMMAND_IDS) {
     const cmdPath = adapter.getFilePath(commandId);
     const fullPath = path.isAbsolute(cmdPath) ? cmdPath : path.join(projectPath, cmdPath);
-    if (fs.existsSync(fullPath)) {
+    if (view.exists(fullPath)) {
       return true;
     }
   }
@@ -196,81 +209,8 @@ export function toolHasAnyConfiguredCommand(projectPath: string, toolId: string)
  * CRLF line endings, which a Windows clone with `core.autocrlf` reintroduces on
  * every checkout of committed command files.
  */
-function normalizeCommandContent(content: string): string {
+export function normalizeCommandContent(content: string): string {
   return content.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n');
-}
-
-/**
- * Checks whether command files for a tool on disk match current generated command contents.
- *
- * Command files carry no version stamp, so content equality is the only available
- * "is this current?" signal for a commands-only install.
- */
-export function areCommandFilesUpToDate(
-  projectRoot: string,
-  toolId: string,
-  options?: ToolStatusOptions
-): boolean {
-  const adapter = CommandAdapterRegistry.get(toolId);
-  if (!adapter) return false;
-
-  let workflows: readonly string[];
-  if (options?.workflows) {
-    workflows = options.workflows;
-  } else {
-    try {
-      const globalCfg = getGlobalConfig();
-      const profile = globalCfg.profile ?? 'core';
-      workflows = getProfileWorkflows(profile, globalCfg.workflows);
-    } catch {
-      workflows = ALL_WORKFLOWS;
-    }
-  }
-
-  const knownWorkflows = workflows.filter((w): w is (typeof ALL_WORKFLOWS)[number] =>
-    (ALL_WORKFLOWS as readonly string[]).includes(w)
-  );
-
-  // Compare against exactly what `update` writes, plugin overlays included;
-  // otherwise every overlay-bearing project reads as stale on each run. An
-  // overlay that cannot be resolved means the files are not current: report
-  // stale and let `update` surface the error.
-  const overlays = overlaysForDetection(projectRoot, options);
-  if (!overlays) return false;
-  const commandContents = getOverlaidCommandContents(knownWorkflows, overlays);
-  const generatedCommands = generateCommands(commandContents, adapter);
-
-  if (generatedCommands.length === 0) {
-    return false;
-  }
-
-  for (const cmd of generatedCommands) {
-    const cmdPath = path.isAbsolute(cmd.path) ? cmd.path : path.join(projectRoot, cmd.path);
-    if (!fs.existsSync(cmdPath)) {
-      return false;
-    }
-    try {
-      const existingContent = fs.readFileSync(cmdPath, 'utf-8');
-      if (normalizeCommandContent(existingContent) !== normalizeCommandContent(cmd.fileContent)) {
-        return false;
-      }
-    } catch {
-      return false;
-    }
-  }
-
-  // Also check no extra command files exist for deselected workflows
-  const desiredWorkflowSet = new Set(knownWorkflows);
-  for (const workflow of ALL_WORKFLOWS) {
-    if (desiredWorkflowSet.has(workflow)) continue;
-    const cmdPath = adapter.getFilePath(workflow);
-    const fullPath = path.isAbsolute(cmdPath) ? cmdPath : path.join(projectRoot, cmdPath);
-    if (fs.existsSync(fullPath)) {
-      return false;
-    }
-  }
-
-  return true;
 }
 
 /**
@@ -282,27 +222,11 @@ export function getToolStates(projectRoot: string): Map<string, ToolSkillStatus>
 
   for (const tool of tools) {
     const skillStatus = getToolSkillStatus(projectRoot, tool.value);
-    const markerConfigured =
-      Boolean(tool.skillsDir) &&
-      readSharedSkillTarget(projectRoot, tool.skillsDir!) === tool.value;
+    // A listed tool is set up even when its delivery writes no skills.
     states.set(
       tool.value,
-      markerConfigured
-        ? { ...skillStatus, configured: true }
-        : skillStatus
+      isListedToolPresent(projectRoot, tool.value) ? { ...skillStatus, configured: true } : skillStatus
     );
-  }
-
-  const configuredTools = tools.filter(
-    (tool) => tool.skillsDir && states.get(tool.value)?.configured
-  );
-  const activeSharedTargets = new Set(
-    reconcileSharedSkillTargets(projectRoot, configuredTools).map((tool) => tool.value)
-  );
-  for (const tool of configuredTools) {
-    if (!activeSharedTargets.has(tool.value)) {
-      states.set(tool.value, { configured: false, fullyConfigured: false, skillCount: 0 });
-    }
   }
 
   return states;
@@ -312,27 +236,16 @@ export function getToolStates(projectRoot: string): Map<string, ToolSkillStatus>
  * Extracts the generatedBy version from a skill file's YAML frontmatter.
  * Returns null if the field is not found or the file doesn't exist.
  */
-/**
- * Reads the plugin-overlay fingerprint (`metadata.overlays`) from a skill
- * file's frontmatter; '' when absent (rendered without overlays).
- */
-export function extractOverlayFingerprint(skillFilePath: string): string {
+export function extractGeneratedByVersion(
+  skillFilePath: string,
+  view: FileView = DISK_VIEW
+): string | null {
   try {
-    const content = fs.readFileSync(skillFilePath, 'utf-8');
-    const frontmatter = /^---\n([\s\S]*?)\n---/.exec(content.replace(/\r\n/g, '\n'))?.[1] ?? '';
-    return /^\s*overlays:\s*["']?([0-9a-f]+)["']?\s*$/m.exec(frontmatter)?.[1] ?? '';
-  } catch {
-    return '';
-  }
-}
-
-export function extractGeneratedByVersion(skillFilePath: string): string | null {
-  try {
-    if (!fs.existsSync(skillFilePath)) {
+    if (!view.exists(skillFilePath)) {
       return null;
     }
 
-    const content = fs.readFileSync(skillFilePath, 'utf-8');
+    const content = view.read(skillFilePath);
 
     // Look for generatedBy in the YAML frontmatter
     // The file format is:
@@ -343,10 +256,18 @@ export function extractGeneratedByVersion(skillFilePath: string): string | null 
     //   version: "1.0"
     //   generatedBy: "0.23.0"
     // ---
-    const generatedByMatch = content.match(/^\s*generatedBy:\s*["']?([^"'\n]+)["']?\s*$/m);
+    // Scanned per line, and with `[ \t]` rather than `\s`, so the leading
+    // whitespace run can never cross a newline. A single `m`-anchored `\s*`
+    // over the whole file re-scans it from every line start, which is
+    // quadratic on a whitespace-heavy SKILL.md.
+    for (const line of content.split(/\r\n?|\n/)) {
+      const generatedByMatch = line.match(
+        /^[ \t]*generatedBy:[ \t]*["']?([^"'\n]+)["']?[ \t]*$/
+      );
 
-    if (generatedByMatch && generatedByMatch[1]) {
-      return generatedByMatch[1].trim();
+      if (generatedByMatch && generatedByMatch[1]) {
+        return generatedByMatch[1].trim();
+      }
     }
 
     return null;
@@ -356,15 +277,34 @@ export function extractGeneratedByVersion(skillFilePath: string): string | null 
 }
 
 /**
- * Gets version status for a tool by reading its skill files, falling back to a
- * command-content fingerprint for installs that have commands but no skills.
+ * Whether a skill file is the published text of this version's skill: what a
+ * project's `.agents/skills` holds, with no version stamp to read.
+ */
+function isPublishedSkillText(skillName: string, skillFile: string, version: string, view: FileView, toolId: string): boolean {
+  try {
+    const text = normalizeGeneratedContent(view.read(skillFile));
+    const source = expectedSkillContents(version).get(skillName);
+    return source !== undefined && projectSkillText(toolId, source) === text;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Gets version status for a tool by reading its skill files. Command files
+ * never make a tool current: OpenSpec 2.0 installs skills only.
  */
 export function getToolVersionStatus(
   projectRoot: string,
   toolId: string,
   currentVersion: string,
-  options?: ToolStatusOptions
+  options?: {
+    workflows?: readonly string[];
+    /** The tree to read; the disk unless an update is planning. */
+    view?: FileView;
+  }
 ): ToolVersionStatus {
+  const view = options?.view ?? DISK_VIEW;
   const tool = AI_TOOLS.find((t) => t.value === toolId);
   if (!tool || !toolSupportsSkills(tool)) {
     return {
@@ -372,137 +312,105 @@ export function getToolVersionStatus(
       toolName: toolId,
       configured: false,
       generatedByVersion: null,
-      overlaysChanged: false,
-      globalOverlaysDiffer: false,
       needsUpdate: false,
     };
   }
 
-  const skillsDirs = [
-    resolveToolSkillsDir(projectRoot, tool),
-    ...(tool.legacySkillsDirs ?? []).map((root) =>
-      path.join(projectRoot, root, 'skills')
-    ),
-  ];
+  const skillsDirs = skillDirsForTool(projectRoot, tool, view);
+  const ownDir = resolveSkillLinkDir(projectRoot, tool);
   let generatedByVersion: string | null = null;
-  let foundSkillFile: string | null = null;
+  let foundSkill = false;
 
-  // 1. Find the first skill file that exists and read its version
+  // 1. Find the first skill file that exists and read its version.
   for (const skillName of SKILL_NAMES) {
     for (const skillsDir of skillsDirs) {
       const skillFile = path.join(skillsDir, skillName, 'SKILL.md');
-      if (fs.existsSync(skillFile)) {
-        generatedByVersion = extractGeneratedByVersion(skillFile);
-        foundSkillFile = skillFile;
+      if (view.exists(skillFile)) {
+        const target = skillsDir === ownDir ? toolId : 'openspec';
+        generatedByVersion =
+          extractGeneratedByVersion(skillFile, view) ??
+          (usesSharedSkills(tool) && isPublishedSkillText(skillName, skillFile, currentVersion, view, target)
+            ? currentVersion
+            : null);
+        foundSkill = true;
         break;
       }
     }
-    if (foundSkillFile) break;
+    if (foundSkill) break;
   }
 
-  const skillConfigured = getToolSkillStatus(projectRoot, toolId).configured;
-  const commandConfigured = toolHasAnyConfiguredCommand(projectRoot, toolId);
-  const markerConfigured =
-    Boolean(tool.skillsDir) &&
-    readSharedSkillTarget(projectRoot, tool.skillsDir!) === toolId;
-  const configured = skillConfigured || commandConfigured || markerConfigured;
-
-  // Resolved at most once per call, and only when something is checked
-  // against it; update passes the overlays it renders with.
-  let overlays: WorkflowOverlays | null | undefined;
-  const projectOverlays = () => {
-    if (overlays === undefined) overlays = overlaysForDetection(projectRoot, options);
-    return overlays;
-  };
-
-  // 2. Commands-only installs have no skill file to read a version from, so fall
-  //    back to comparing the generated command content. Deliberately skipped when
-  //    skill files exist: an unreadable version there must still force a rewrite.
-  if (!skillConfigured && commandConfigured) {
-    const current = projectOverlays();
-    if (current && areCommandFilesUpToDate(projectRoot, toolId, { ...options, overlays: current })) {
-      generatedByVersion = currentVersion;
-    }
-  }
-
-  // 3. A skill records the overlay fingerprint it was rendered with; the
-  //    version alone cannot tell that a plugin's overlay changed since.
-  //    Skipped for a global skill target (e.g. ~/.minimax/skills): it is shared
-  //    by every project, so comparing it with this project's overlays would
-  //    make projects with different plugins re-render it for each other on
-  //    every update. Those fall back to the version check alone.
-  //    For those, a differing fingerprint is only surfaced as a hint.
-  let overlaysChanged = false;
-  let globalOverlaysDiffer = false;
-  if (skillConfigured && foundSkillFile) {
-    const current = projectOverlays();
-    const differs = current === null || extractOverlayFingerprint(foundSkillFile) !== current.fingerprint;
-    if (hasGlobalSkillTarget(tool)) {
-      globalOverlaysDiffer = differs;
-    } else {
-      overlaysChanged = differs;
-    }
-  }
-  if (!skillConfigured && !commandConfigured && markerConfigured) {
-    const delivery = getGlobalConfig().delivery ?? 'both';
-    if (
-      !shouldGenerateSkillsForTool(toolId, delivery) &&
-      !shouldGenerateCommandsForTool(toolId, delivery)
-    ) {
-      generatedByVersion = currentVersion;
-    }
-  }
-
-  const needsUpdate = configured && (
-    generatedByVersion === null || generatedByVersion !== currentVersion || overlaysChanged
-  );
+  // Configured from any of its skills; current only from those found above.
+  const commandConfigured = toolHasAnyConfiguredCommand(projectRoot, toolId, view);
+  const markerConfigured = isListedToolPresent(projectRoot, toolId, view) || hasSkillLinks(projectRoot, tool, view);
+  const configured =
+    getToolSkillStatus(projectRoot, toolId, view).configured || commandConfigured || markerConfigured;
+  // 2. OpenSpec 2.0 installs skills only, so command files never make a tool
+  //    current: a commands-only install from 1.x has no skills and always
+  //    needs an update, which installs them and removes the generated commands.
+  //    Leftover command files beside current skills are removal work found by
+  //    profile drift, not a reason to rewrite the skills.
+  const needsUpdate =
+    configured && (generatedByVersion === null || generatedByVersion !== currentVersion);
 
   return {
     toolId,
     toolName: tool.name,
     configured,
     generatedByVersion,
-    overlaysChanged,
-    globalOverlaysDiffer,
     needsUpdate,
   };
 }
 
 /**
+ * Whether a tool still has OpenSpec commands under a former root, such as a
+ * commands-only Antigravity install in `.agent/workflows`. Like legacy skills,
+ * they mark the tool as configured, so update can generate the current files
+ * and retire the old ones instead of reporting no tools at all.
+ */
+function hasLegacyCommands(projectRoot: string, toolId: string, view: FileView): boolean {
+  const tool = AI_TOOLS.find((t) => t.value === toolId);
+  const adapter = CommandAdapterRegistry.get(toolId);
+  if (!tool?.skillsDir || !adapter) return false;
+  return (tool.legacySkillsDirs ?? []).some((legacyRoot) =>
+    COMMAND_IDS.some((commandId) => {
+      const commandPath = adapter.getFilePath(commandId);
+      const segments = commandPath.split(/[\\/]/);
+      if (path.isAbsolute(commandPath) || segments[0] !== tool.skillsDir) return false;
+      segments[0] = legacyRoot;
+      const file = path.join(projectRoot, ...segments);
+      try {
+        FileSystemUtils.assertProjectArtifactPath(projectRoot, file);
+        return view.exists(file);
+      } catch {
+        return false;
+      }
+    })
+  );
+}
+
+/**
  * Gets all configured tools in the project (configured via skills or commands).
  */
-export function getConfiguredTools(projectRoot: string): string[] {
-  const configured = AI_TOOLS
+export function getConfiguredTools(projectRoot: string, view: FileView = DISK_VIEW): string[] {
+  const listed = readSkillToolList(projectRoot, view);
+  return AI_TOOLS
     .filter((t) => {
       if (!toolSupportsSkills(t)) return false;
+      const aliases = agentsByProjectFolder.get(installerAgent(t.value).projectSkillsDir);
+      if (aliases && aliases.length > 1 && !listed.includes(t.value)) {
+        if (aliases.some(id => listed.includes(id)) || t.value !== aliases[0]) return false;
+      }
       return (
-        getToolSkillStatus(projectRoot, t.value).configured ||
-        toolHasAnyConfiguredCommand(projectRoot, t.value) ||
+        getToolSkillStatus(projectRoot, t.value, view).configured ||
+        toolHasAnyConfiguredCommand(projectRoot, t.value, view) ||
         (
           resolveCommandSurfaceCapability(t.value) === 'adapter-backed' &&
-          hasLegacySkills(projectRoot, t)
+          (hasLegacySkills(projectRoot, t, view) || hasLegacyCommands(projectRoot, t.value, view))
         ) ||
-        (Boolean(t.skillsDir) &&
-          readSharedSkillTarget(projectRoot, t.skillsDir!) === t.value)
+        isListedToolPresent(projectRoot, t.value, view) ||
+        hasSkillLinks(projectRoot, t, view)
       );
-    });
-  const activeProjectTools = new Set(
-    reconcileSharedSkillTargets(
-      projectRoot,
-      configured.filter((tool) => tool.skillsDir)
-    ).map((tool) => tool.value)
-  );
-  return configured
-    .filter(
-      (tool) =>
-        tool.globalSkillsDir ||
-        toolHasAnyConfiguredCommand(projectRoot, tool.value) ||
-        (
-          resolveCommandSurfaceCapability(tool.value) === 'adapter-backed' &&
-          hasLegacySkills(projectRoot, tool)
-        ) ||
-        activeProjectTools.has(tool.value)
-    )
+    })
     .map((tool) => tool.value);
 }
 

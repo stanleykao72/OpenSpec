@@ -6,7 +6,6 @@
 
 import chalk from 'chalk';
 import { listSchemasWithInfo } from '../../core/artifact-graph/index.js';
-import { getLoadedPlugins } from '../../core/plugin/context.js';
 import { resolveRootForCommand } from '../../core/root-selection.js';
 
 // -----------------------------------------------------------------------------
@@ -32,7 +31,7 @@ export async function schemasCommand(options: SchemasOptions): Promise<void> {
     return;
   }
 
-  const schemas = listSchemasWithInfo(root.path, getLoadedPlugins(root.path));
+  const schemas = listSchemasWithInfo(root.path);
 
   if (options.json) {
     console.log(JSON.stringify(schemas, null, 2));

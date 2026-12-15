@@ -1,46 +1,17 @@
+import { mkdir } from 'node:fs/promises';
 import path from 'path';
 import { FileSystemUtils } from './file-system.js';
 import { writeChangeMetadata, validateSchemaName } from './change-metadata.js';
 import { formatLocalDate } from './date.js';
 import { readProjectConfig } from '../core/project-config.js';
-import type { ChangeClass } from '../core/artifact-graph/types.js';
 import { isKebabId } from '../core/id.js';
-import { resolveSchema } from '../core/artifact-graph/resolver.js';
+import { loadSchemaFromDir, resolveSchemaDir } from '../core/artifact-graph/resolver.js';
+import type { Preset } from '../core/presets/preset.js';
+import { isNodeErrorCode } from '../core/file-state.js';
 import { isSpecsArtifactPath } from '../core/artifact-graph/outputs.js';
 import type { ChangeMetadata } from '../core/change-metadata/index.js';
 
 const DEFAULT_SCHEMA = 'spec-driven';
-const DEFAULT_CHANGES_DIR = path.join('openspec', 'changes');
-
-/**
- * Returns the changes directory path for a project.
- *
- * Reads `changesDir` from `openspec/config.yaml` if set,
- * otherwise falls back to the default `openspec/changes`.
- *
- * @param projectRoot - The root directory of the project
- * @returns Absolute path to the changes directory
- *
- * @example
- * // Default: returns /path/to/project/openspec/changes
- * getChangesDir('/path/to/project')
- *
- * @example
- * // With config changesDir: "user/my_module/.specs/changes"
- * // Returns /path/to/project/user/my_module/.specs/changes
- * getChangesDir('/path/to/project')
- */
-export function getChangesDir(projectRoot: string): string {
-  try {
-    const config = readProjectConfig(projectRoot);
-    if (config?.changesDir) {
-      return path.join(projectRoot, config.changesDir);
-    }
-  } catch {
-    // If config read fails, use default
-  }
-  return path.join(projectRoot, DEFAULT_CHANGES_DIR);
-}
 
 /**
  * Options for creating a change.
@@ -48,8 +19,8 @@ export function getChangesDir(projectRoot: string): string {
 export interface CreateChangeOptions {
   /** The workflow schema to use (default: 'spec-driven') */
   schema?: string;
-  /** The change class for gate profile routing (default: 'feature') */
-  changeClass?: ChangeClass;
+  /** The preset the change uses. It's saved in place of a schema. */
+  preset?: Preset;
   /** Default schema to use when no explicit schema or project config is present */
   defaultSchema?: string;
   /** Directory that should contain the change directories */
@@ -175,9 +146,11 @@ export async function createChange(
 
   const defaultSchema = options.defaultSchema ?? DEFAULT_SCHEMA;
 
-  // Determine schema: explicit option → project config → supplied default
+  // Determine schema: preset → explicit option → project config → supplied default
   let schemaName: string;
-  if (options.schema) {
+  if (options.preset) {
+    schemaName = options.preset.schema.name;
+  } else if (options.schema) {
     schemaName = options.schema;
   } else {
     // Try to read from project config
@@ -190,21 +163,14 @@ export async function createChange(
     }
   }
 
-  // Validate the resolved schema
-  validateSchemaName(schemaName, projectRoot);
-
-  // Build the change directory path.
-  // Explicit options.changesDir (upstream v1.4.1) takes precedence; otherwise
-  // fall back to the fork's config-aware getChangesDir (honors config.changesDir,
-  // e.g. the vault changesDir, then the default openspec/changes).
-  const changeDir = path.join(options.changesDir ?? getChangesDir(projectRoot), name);
-
-  // Check if change already exists
-  if (await FileSystemUtils.directoryExists(changeDir)) {
-    throw new Error(`Change '${name}' already exists at ${changeDir}`);
+  // Validate the resolved schema. A preset's was checked when it was read.
+  if (!options.preset) {
+    validateSchemaName(schemaName, projectRoot);
   }
 
-  const schema = resolveSchema(schemaName, projectRoot);
+  const schema = loadSchemaFromDir(
+    options.preset?.schema.dir ?? resolveSchemaDir(schemaName, projectRoot)
+  );
   const skipsSpecs = !schema.artifacts.some(artifact =>
     isSpecsArtifactPath(artifact.generates)
   );
@@ -216,9 +182,18 @@ export async function createChange(
   // none exists. The config records the PROJECT default schema, never
   // a one-change --schema override.
   const openspecDir = path.join(projectRoot, 'openspec');
-
-  // Create the directory (including parent directories if needed)
-  await FileSystemUtils.createDirectory(changeDir);
+  const changesDir = options.changesDir ?? path.join(openspecDir, 'changes');
+  const changeDir = path.join(changesDir, name);
+  await FileSystemUtils.createDirectory(changesDir);
+  // Only the caller that creates the change may report a successful scaffold.
+  try {
+    await mkdir(changeDir);
+  } catch (error) {
+    if (isNodeErrorCode(error, 'EEXIST') && await FileSystemUtils.directoryExists(changeDir)) {
+      throw new Error(`Change '${name}' already exists at ${changeDir}`);
+    }
+    throw error;
+  }
   await FileSystemUtils.createDirectory(path.join(openspecDir, 'specs'));
   await FileSystemUtils.createDirectory(path.join(openspecDir, 'changes', 'archive'));
   const configPath = path.join(openspecDir, 'config.yaml');
@@ -230,11 +205,10 @@ export async function createChange(
     await FileSystemUtils.writeFile(configPath, `schema: ${defaultSchema}\n`);
   }
 
-  // Write metadata file with schema, creation date, optional change class, and skip_specs
+  // Write metadata file with preset or schema, and creation date
   writeChangeMetadata(changeDir, {
-    schema: schemaName,
+    ...(options.preset ? { preset: options.preset.name } : { schema: schemaName }),
     created: formatLocalDate(),
-    ...(options.changeClass ? { class: options.changeClass } : {}),
     ...(skipsSpecs ? { skip_specs: true } : {}),
     ...options.metadata,
   }, projectRoot);

@@ -18,6 +18,7 @@ export {
   getToolVersionStatus,
   getConfiguredTools,
   getAllToolVersionStatus,
+  normalizeCommandContent,
 } from './tool-detection.js';
 
 export {
@@ -27,11 +28,8 @@ export {
   getCommandTemplates,
   getCommandContents,
   generateSkillContent,
-  composeTransformers,
-  type SkillContentOptions,
+  generateSkillFiles,
 } from './skill-generation.js';
-
-export { stripSections, listSections } from './template-sections.js';
 
 export {
   type SkillCapableTool,
@@ -40,3 +38,9 @@ export {
   hasGlobalSkillTarget,
   resolveToolSkillsDir,
 } from './skill-paths.js';
+
+export {
+  type IdeRestartSurface,
+  resolveIdeRestartSurface,
+  formatIdeRestart,
+} from './ide-restart.js';

@@ -1,29 +1,61 @@
 import { promises as fs } from 'fs';
 import path from 'path';
 import type { Artifact, SchemaYaml } from '../core/artifact-graph/index.js';
-import { resolveArtifactOutputs, resolveSchema } from '../core/artifact-graph/index.js';
-import { resolveSchemaForChange } from './change-metadata.js';
+import { loadSchemaFromDir, resolveArtifactOutputs } from '../core/artifact-graph/index.js';
+import { resolveChangeSchema } from './change-metadata.js';
 
 /**
- * A Markdown task line: a `-`/`*` bullet carrying a `[ ]` or `[x]` checkbox.
+ * A Markdown task line: a list item carrying a checkbox that holds at most one
+ * non-whitespace marker - `[ ]`, `[x]`, `[]`, `[~]`, `[ x ]` all qualify - under
+ * any CommonMark list marker - `-`, `*`, `+`, or an ordered `1.` / `1)` of up
+ * to nine digits. Reading only `-` and `*` left an unchecked `1. [ ]` or
+ * `+ [ ]` task out of every count, so archive reported "✓ Complete" over it.
  *
  * Leading whitespace is allowed so nested sub-tasks count like their parents.
  * Anchoring at column 0 made `  - [ ] 1.1.1 ...` invisible to progress, to the
  * apply task list, and to archive's incomplete-task check, so a change with
  * unfinished sub-tasks reported "✓ Complete" and archived without a warning.
  *
+ * The marker is no longer restricted to ` `/`x`/`X`, because a checkbox this
+ * pattern rejects is a line that counts toward neither the numerator nor the
+ * denominator: a tasks.md whose remaining work was written `- [~] ...`
+ * reported "✓ Complete" and archived with no incomplete-task warning, and
+ * marking items `[~]` *shrank* the denominator instead of leaving them counted
+ * as not-done (#1761). An empty `[]` and a padded `[ x]` were lost the same
+ * silent way. Only `x`/`X` means done, so every unrecognised marker reads as
+ * not-done - the conservative default, and no new concept: OpenSpec does not
+ * adopt `[~]` or any other marker's meaning, it just stops dropping the line.
+ *
  * Permissive on purpose, and safe to keep that way: any character class
- * tightened here - the `\s` inside the brackets, which lets a tab or
- * non-breaking space stand for an empty box - drops lines that used to count,
- * and a task this parser drops is a task `openspec archive` stops warning about.
+ * tightened here drops lines that used to count, and a task this parser drops
+ * is a task `openspec archive` stops warning about. The cost of the wide class
+ * is over-counting - `- [1] ...` in a tasks file now reads as one unfinished
+ * task - which is a loud, correctable false positive, unlike the silent loss.
+ *
+ * Where the width stops, and why: the marker is one token, so a *multi*
+ * character bracket stays unmatched. Widening to `[^\]]*` would swallow the
+ * commonest bullet in Markdown - `- [Some doc](./doc.md)`, whose `]` is
+ * followed by `(`, not by a space - and turn every link list into phantom
+ * unfinished work. A dropped `- [WIP] ...` is the accepted residue of keeping
+ * link bullets out; report it as a bug in this trade, not in the marker set.
+ *
+ * One-character labels need the same guard, which the width alone does not
+ * give: `- [A](https://example.com)` and `- [1](./one)` are a link bullet and
+ * a reference-link bullet, not tasks, yet their label is a single token and
+ * would match. So the closing bracket may not be followed by `(` or `[`, the
+ * only two characters that continue Markdown link syntax. A checkbox is
+ * followed by its description or by end of line, and `- [x]done` still parses.
+ * The one exception is a whitespace-only box: `- [ ](...)` and `- [ ][...]`
+ * matched the strict pattern as unfinished tasks, so they still count. The guard
+ * may drop only lines that could never hide open work.
  *
  * Deliberately unanchored at the end: `.` does not match `\r`, so writing the
  * description group as `(.*)$` would reject every line of a CRLF tasks.md.
  */
-const TASK_LINE_PATTERN = /^\s*[-*]\s*\[([\sxX])\]\s*(.*)/;
+const TASK_LINE_PATTERN = /^\s*(?:[-*+]|\d{1,9}[.)])\s*\[(?:\s*([^\]\s]?)\s*\](?![([])|\s+\])\s*(.*)/;
 
 export interface ParsedTask {
-  /** Checkbox state: `[x]`/`[X]` is done, anything else is not. */
+  /** Checkbox state: `[x]`/`[X]` is done, every other marker (and none) is not. */
   done: boolean;
   /** Task text after the checkbox, trimmed (may be empty). */
   description: string;
@@ -40,12 +72,77 @@ export interface ParsedTask {
  * losing a real task is a silent one.
  */
 export function parseTaskLines(content: string): ParsedTask[] {
-  const tasks: ParsedTask[] = [];
+  return parseLocatedTaskLines(content).map(({ done, description }) => ({ done, description }));
+}
 
-  for (const line of content.split('\n')) {
+/** A parsed task plus the one-based line its checkbox sits on. */
+export interface LocatedParsedTask extends ParsedTask {
+  line: number;
+}
+
+/**
+ * A line that ends the task above it instead of continuing its text: the
+ * Markdown constructs that close a paragraph. Each alternative, in order:
+ * a blank line; an ATX heading (`#` then a space, so a wrapped `#2227` still
+ * continues); a code fence; a block quote; an HTML comment or declaration
+ * (`<!--`, `<!X`, `<?`, so wrapped `<Widget>` or `<= 5` text still continues);
+ * a setext underline (`===` or `--`) or thematic break (`***`, `- - -`); or
+ * any list item - a sibling task, a sub-task, or a plain note bullet.
+ *
+ * Narrower than a full Markdown parser on purpose. Any numbered line ends the
+ * task, though a renderer would sometimes continue it: telling a wrapped
+ * `2. ...` from a sibling list item needs list nesting this parser does not
+ * track, and cutting a rare wrap short is safer than merging another item in.
+ */
+const TASK_TEXT_BREAK_PATTERN = new RegExp(
+  [
+    /^\s*$/,
+    /^\s*#{1,6}(?:\s|$)/,
+    /^\s*(?:```|~~~)/,
+    /^\s*>/,
+    /^\s*<[!?]/,
+    /^\s*(?:=+|-+)\s*$/,
+    /^\s*([-*_])(?:\s*\1){2,}\s*$/,
+    /^\s*(?:[-*+]|\d{1,9}[.)])(?:\s|$)/,
+  ]
+    .map((part) => part.source)
+    .join('|')
+);
+
+/** A trailing odd run of `\` is a Markdown hard line break; an even run is escaped text. */
+const HARD_BREAK_PATTERN = /(?<!\\)(?:\\\\)*\\$/;
+
+/**
+ * Same as `parseTaskLines`, with each task's line number.
+ *
+ * A task's text is its whole first paragraph, the way Markdown renders a
+ * wrapped list item: each following line that does not end the paragraph is
+ * joined onto the description with a single space. Reading the checkbox line
+ * alone cut a wrapped task off at its first newline, so `openspec instructions
+ * apply` handed the agent half a sentence while the count still looked right
+ * (#2227). A hard line break's trailing `\` is dropped before the join.
+ * Counting is unaffected: a continuation line is never itself a task.
+ */
+export function parseLocatedTaskLines(content: string): LocatedParsedTask[] {
+  const tasks: LocatedParsedTask[] = [];
+  let current: LocatedParsedTask | undefined;
+
+  for (const [index, line] of content.split('\n').entries()) {
     const match = line.match(TASK_LINE_PATTERN);
     if (match) {
-      tasks.push({ done: match[1].toLowerCase() === 'x', description: match[2].trim() });
+      current = {
+        done: (match[1] ?? '').toLowerCase() === 'x',
+        description: match[2].trim(),
+        line: index + 1,
+      };
+      tasks.push(current);
+    } else if (current && !TASK_TEXT_BREAK_PATTERN.test(line)) {
+      const head = HARD_BREAK_PATTERN.test(current.description)
+        ? current.description.slice(0, -1).trimEnd()
+        : current.description;
+      current.description = head ? `${head} ${line.trim()}` : line.trim();
+    } else {
+      current = undefined;
     }
   }
 
@@ -80,21 +177,20 @@ function findTrackedTasksArtifact(schema: SchemaYaml): Artifact | undefined {
 }
 
 /**
- * Run-scoped memo mapping a schema name to its tracked-tasks `generates` glob.
+ * Run-scoped memo mapping a schema's folder to its tracked-tasks `generates` glob.
  * When one command resolves progress for many changes under a constant
  * `projectRoot` — e.g. `validate --archived` over an append-only archive — this
  * avoids re-reading and re-parsing (YAML + Zod) the same `schema.yaml` once per
- * change. Keyed by schema name alone, which is safe *only* because a single run
- * holds `projectRoot` constant; never reuse one cache across differing roots.
+ * change. Keyed by folder, because different schemas can share a name.
  */
 export type SchemaGlobCache = Map<string, string | undefined>;
 
 /**
  * Resolves the tracked-tasks artifact's output glob for a change, or undefined
  * when the schema cannot be resolved or no tracked-tasks artifact exists.
- * `resolveSchema` throws on an unresolvable/misnamed schema; we swallow that so
+ * `resolveChangeSchema` throws on an unresolvable/misnamed schema; we swallow that so
  * the caller falls back to a single top-level `tasks.md` and never crashes.
- * A `schemaGlobCache`, when supplied, memoizes the schema-name → glob lookup for
+ * A `schemaGlobCache`, when supplied, memoizes the schema-folder → glob lookup for
  * the duration of one run.
  */
 function resolveTrackedTasksGlob(
@@ -103,11 +199,10 @@ function resolveTrackedTasksGlob(
   schemaGlobCache?: SchemaGlobCache
 ): string | undefined {
   try {
-    const schemaName = resolveSchemaForChange(changeDir, undefined, projectRoot);
-    if (schemaGlobCache?.has(schemaName)) return schemaGlobCache.get(schemaName);
-    const schema = resolveSchema(schemaName, projectRoot);
-    const generates = findTrackedTasksArtifact(schema)?.generates;
-    schemaGlobCache?.set(schemaName, generates);
+    const { dir } = resolveChangeSchema(changeDir, undefined, projectRoot);
+    if (schemaGlobCache?.has(dir)) return schemaGlobCache.get(dir);
+    const generates = findTrackedTasksArtifact(loadSchemaFromDir(dir))?.generates;
+    schemaGlobCache?.set(dir, generates);
     return generates;
   } catch {
     return undefined;

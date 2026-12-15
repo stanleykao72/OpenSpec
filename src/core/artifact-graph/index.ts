@@ -1,10 +1,6 @@
 // Types
 export {
   ArtifactSchema,
-  GateSchema,
-  GatesSchema,
-  TddConfigSchema,
-  StepSchema,
   SchemaYamlSchema,
   type Artifact,
   type SchemaYaml,
@@ -30,6 +26,7 @@ export {
 // Schema resolution
 export {
   resolveSchema,
+  loadSchemaFromDir,
   listSchemas,
   listSchemasWithInfo,
   getSchemaDir,

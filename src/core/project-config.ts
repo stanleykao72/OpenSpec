@@ -1,7 +1,9 @@
 import { existsSync, readFileSync, statSync } from 'fs';
 import path from 'path';
-import { parse as parseYaml } from 'yaml';
+import { isMap, isScalar, isSeq, parseDocument, type Document, type Pair } from 'yaml';
 import { z } from 'zod';
+
+import { getStoreMetadataPath } from './store/foundation.js';
 
 export const OPERATION_IDS = ['apply', 'archive'] as const;
 export type OperationId = (typeof OPERATION_IDS)[number];
@@ -36,14 +38,6 @@ export const ProjectConfigSchema = z.object({
     .min(1)
     .describe('The workflow schema to use (e.g., "spec-driven")'),
 
-  // Optional: custom directory for changes (relative to project root)
-  // Default: "openspec/changes"
-  changesDir: z
-    .string()
-    .min(1)
-    .optional()
-    .describe('Custom directory for changes, relative to project root (default: "openspec/changes")'),
-
   // Optional: project context (injected into all artifact instructions)
   // Max size: 50KB (enforced during parsing)
   context: z
@@ -60,22 +54,6 @@ export const ProjectConfigSchema = z.object({
     .optional()
     .describe('Per-artifact rules, keyed by artifact ID'),
 
-  // Optional: plugin whitelist (only listed plugins are loaded, order matters)
-  // null (a bare `plugins:` key) means no plugins, as in readProjectConfig.
-  plugins: z
-    .array(z.string().min(1))
-    .nullish()
-    .transform((plugins) => plugins ?? undefined)
-    .describe('Plugin names to load, in execution order'),
-
-  // Optional: per-plugin configuration (namespaced by plugin name)
-  plugin_config: z
-    .record(
-      z.string(), // plugin name
-      z.record(z.string(), z.unknown()) // plugin-specific config (validated by plugin)
-    )
-    .optional()
-    .describe('Per-plugin configuration, keyed by plugin name'),
   // Optional: per-operation advisory guidance, kept separate from artifact rules.
   operations: z
     .object({
@@ -93,10 +71,16 @@ export const ProjectConfigSchema = z.object({
   // Optional: the declared default store. Only consulted by root
   // resolution when this openspec/ directory is config-only (no specs/
   // or changes/); a fallback, never an override.
+  // `store: <id>` uses the registered (shared) checkout. The map form can
+  // ask for a checkout dedicated to this project directory. Root resolution
+  // parses this strictly through readStorePointer.
   store: z
-    .string()
+    .union([
+      z.string(),
+      z.object({ id: z.string(), checkout: z.enum(['shared', 'dedicated']).optional() }).strict(),
+    ])
     .optional()
-    .describe('Store id used as the OpenSpec root when no local planning shape exists'),
+    .describe('Store used as the OpenSpec root when no local planning shape exists: an id, or { id, checkout }'),
 
   // Optional: GitHub Copilot integration preferences. `cloudAgent` is the
   // opt-in for generating the Copilot cloud coding-agent files (a GitHub
@@ -107,8 +91,15 @@ export const ProjectConfigSchema = z.object({
     })
     .optional()
     .describe('GitHub Copilot integration preferences'),
-});
 
+  // Optional: `project` records that the team chose to keep OpenSpec's skills
+  // in this repository, so `openspec update` stops offering the move to the
+  // skills installed on each machine.
+  skillsScope: z
+    .enum(['project', 'global'])
+    .optional()
+    .describe('Where this project keeps its OpenSpec skills'),
+});
 
 /** Normalized in-memory shape of a referenced store declaration. */
 export interface DeclarationEntry {
@@ -143,12 +134,12 @@ export function loadOperationInputs(
   };
 }
 
-function parseOperations(raw: unknown): OperationsConfig | undefined {
+function parseOperations(raw: unknown, warn: Warn): OperationsConfig | undefined {
   if (raw === undefined) {
     return undefined;
   }
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-    console.warn(`Invalid 'operations' field in config (must be object)`);
+    warn(`Invalid 'operations' field in config (must be object)`);
     return undefined;
   }
 
@@ -157,7 +148,7 @@ function parseOperations(raw: unknown): OperationsConfig | undefined {
 
   for (const [operationId, value] of Object.entries(raw)) {
     if (!supported.has(operationId)) {
-      console.warn(
+      warn(
         `Unknown operation ID '${operationId}' in config. Supported operation IDs: ${OPERATION_IDS.join(', ')}`
       );
       continue;
@@ -165,7 +156,7 @@ function parseOperations(raw: unknown): OperationsConfig | undefined {
 
     const typedOperationId = operationId as OperationId;
     if (!value || typeof value !== 'object' || Array.isArray(value)) {
-      console.warn(
+      warn(
         `Invalid 'operations.${operationId}' field in config (must be object), ignoring this operation`
       );
       continue;
@@ -174,7 +165,7 @@ function parseOperations(raw: unknown): OperationsConfig | undefined {
     const operation = value as Record<string, unknown>;
     const unknownFields = Object.keys(operation).filter((field) => field !== 'guidance');
     if (unknownFields.length > 0) {
-      console.warn(
+      warn(
         `Unknown field(s) in 'operations.${operationId}': ${unknownFields.join(', ')}. Supported fields: guidance`
       );
     }
@@ -185,7 +176,7 @@ function parseOperations(raw: unknown): OperationsConfig | undefined {
 
     const guidanceResult = z.array(z.string()).safeParse(operation.guidance);
     if (!guidanceResult.success) {
-      console.warn(
+      warn(
         `Guidance for operation '${operationId}' must be an array of strings, ignoring this operation's guidance`
       );
       continue;
@@ -193,7 +184,7 @@ function parseOperations(raw: unknown): OperationsConfig | undefined {
 
     const guidance = guidanceResult.data.filter((entry) => entry.length > 0);
     if (guidance.length < guidanceResult.data.length) {
-      console.warn(
+      warn(
         `Some guidance for operation '${operationId}' are empty strings, ignoring them`
       );
     }
@@ -268,7 +259,196 @@ function parseDeclarationList(raw: unknown): DeclarationEntry[] | undefined {
   return byId.size > 0 ? [...byId.values()] : undefined;
 }
 
+/** The top-level `lifecycle` entries of a parsed config, in file order. */
+export function topLevelLifecyclePairs(doc: Document): Pair[] {
+  if (!isMap(doc.contents)) {
+    return [];
+  }
+  return doc.contents.items.filter((pair) => isScalar(pair.key) && pair.key.value === 'lifecycle');
+}
+
+function hasDuplicateMapKey(node: unknown): boolean {
+  if (isMap(node)) {
+    const seen = new Set<string>();
+    for (const pair of node.items) {
+      const key = isScalar(pair.key)
+        ? `${typeof pair.key.value}:${String(pair.key.value)}`
+        : String(pair.key);
+      if (seen.has(key) || hasDuplicateMapKey(pair.value)) {
+        return true;
+      }
+      seen.add(key);
+    }
+  } else if (isSeq(node)) {
+    return node.items.some((item) => hasDuplicateMapKey(item));
+  }
+  return false;
+}
+
+/**
+ * Parse openspec/config.yaml like `yaml.parse`, without the `lifecycle:` block.
+ * Lifecycle config has its own strict reader (src/core/lifecycle.ts) that
+ * reports problems inside it, such as duplicate keys, broken aliases, or a
+ * repeated `lifecycle:` key, so none of those can block or drop the rest of
+ * the config. Errors outside `lifecycle:` still throw.
+ */
+export function parseConfigYaml(content: string): any {
+  const doc = parseDocument(content);
+  const syntaxError = doc.errors.find((error) => error.code !== 'DUPLICATE_KEY');
+  if (syntaxError) {
+    throw syntaxError;
+  }
+  const lifecyclePairs = topLevelLifecyclePairs(doc);
+  if (isMap(doc.contents) && lifecyclePairs.length > 0) {
+    doc.contents.items = doc.contents.items.filter((pair) => !lifecyclePairs.includes(pair));
+  }
+  if (doc.errors.length > 0 && (lifecyclePairs.length === 0 || hasDuplicateMapKey(doc.contents))) {
+    throw doc.errors[0];
+  }
+  return doc.toJS();
+}
+
 export const MAX_CONTEXT_SIZE = 50 * 1024; // 50KB hard limit, shared with the references index
+
+/**
+ * Build the warning for an artifact whose `rules:` list is not an array of
+ * strings. Names the offending index and what YAML actually produced there, so
+ * a config that silently loses an entire rule set can be fixed without
+ * bisecting the list by hand. A bare `-` item containing an unquoted ": " is the
+ * common cause: YAML reads it as a mapping, so the hint points at quoting.
+ */
+function describeRulesShapeError(artifactId: string, rules: unknown): string {
+  const base = `Rules for '${artifactId}' must be an array of strings, ignoring this artifact's rules`;
+
+  if (!Array.isArray(rules)) {
+    return `${base}. rules.${artifactId} is ${describeYamlType(rules)}`;
+  }
+
+  const bad = rules
+    .map((rule, index) => ({ rule, index }))
+    .filter(({ rule }) => typeof rule !== 'string');
+
+  if (bad.length === 0) {
+    return base;
+  }
+
+  // Name every offending index with its own shape, so a mixed list does not
+  // have to be re-bisected one item at a time.
+  const details = bad
+    .map(({ rule, index }) => `rules.${artifactId}[${index}] is ${describeYamlType(rule)}`)
+    .join('; ');
+
+  // A bare `-` item with an unquoted ": " is the common cause: YAML reads it as
+  // a mapping. Say so rather than leaving the reader to work out the quoting.
+  const hasMapping = bad.some(({ rule }) => rule !== null && typeof rule === 'object' && !Array.isArray(rule));
+  const hint = hasMapping
+    ? ' — an unquoted ": " makes YAML read the item as a key/value pair; quote the whole scalar to keep it a string.'
+    : '';
+
+  return `${base}. ${details}${hint}`;
+}
+
+/** Name a YAML value's shape in a warning, e.g. "a mapping" or "a number". */
+function describeYamlType(value: unknown): string {
+  if (value === null) return 'null';
+  if (Array.isArray(value)) return 'a nested list';
+  const type = typeof value;
+  if (type === 'object') return 'a mapping';
+  if (type === 'number' || type === 'boolean') return `a ${type}`;
+  return `a ${type}`;
+}
+
+type Warn = (message: string) => void;
+
+/** Settings that a project's config.yaml and a preset can both have. */
+export type Settings = Pick<ProjectConfig, 'context' | 'rules' | 'operations'> & {
+  schema?: string;
+};
+
+/**
+ * Parses the settings that config.yaml and presets share. Each field is
+ * checked on its own: a bad value is left out with a warning.
+ */
+export function parseSettings(raw: Record<string, unknown>, warn: Warn): Settings {
+  const config: Settings = {};
+
+  // Parse schema field using Zod
+  const schemaField = z.string().min(1);
+  const schemaResult = schemaField.safeParse(raw.schema);
+  if (schemaResult.success) {
+    config.schema = schemaResult.data;
+  } else if (raw.schema !== undefined) {
+    warn(`Invalid 'schema' field in config (must be non-empty string)`);
+  }
+
+  // Parse context field with size limit
+  if (raw.context !== undefined) {
+    const contextField = z.string();
+    const contextResult = contextField.safeParse(raw.context);
+
+    if (contextResult.success) {
+      const contextSize = Buffer.byteLength(contextResult.data, 'utf-8');
+      if (contextSize > MAX_CONTEXT_SIZE) {
+        warn(
+          `Context too large (${(contextSize / 1024).toFixed(1)}KB, limit: ${MAX_CONTEXT_SIZE / 1024}KB)`
+        );
+        warn(`Ignoring context field`);
+      } else {
+        config.context = contextResult.data;
+      }
+    } else {
+      warn(`Invalid 'context' field in config (must be string)`);
+    }
+  }
+
+  // Parse rules field using Zod
+  if (raw.rules !== undefined) {
+    const rulesField = z.record(z.string(), z.array(z.string()));
+
+    // First check if it's an object structure (guard against null since typeof null === 'object')
+    if (typeof raw.rules === 'object' && raw.rules !== null && !Array.isArray(raw.rules)) {
+      // Artifact ids are intentionally not restricted to the built-in naming
+      // convention, so keys such as "constructor" remain valid for custom
+      // schemas. A null-prototype map preserves those keys as data without
+      // letting "__proto__" mutate the lookup object's prototype.
+      const parsedRules: Record<string, string[]> = Object.create(null);
+      let hasValidRules = false;
+
+      for (const [artifactId, rules] of Object.entries(raw.rules)) {
+        const rulesArrayResult = z.array(z.string()).safeParse(rules);
+
+        if (rulesArrayResult.success) {
+          // Filter out empty strings
+          const validRules = rulesArrayResult.data.filter((r) => r.length > 0);
+          if (validRules.length > 0) {
+            parsedRules[artifactId] = validRules;
+            hasValidRules = true;
+          }
+          if (validRules.length < rulesArrayResult.data.length) {
+            warn(
+              `Some rules for '${artifactId}' are empty strings, ignoring them`
+            );
+          }
+        } else {
+          warn(describeRulesShapeError(artifactId, rules));
+        }
+      }
+
+      if (hasValidRules) {
+        config.rules = parsedRules;
+      }
+    } else {
+      warn(`Invalid 'rules' field in config (must be object)`);
+    }
+  }
+
+  const operations = parseOperations(raw.operations, warn);
+  if (operations) {
+    config.operations = operations;
+  }
+
+  return config;
+}
 
 /**
  * Read and parse openspec/config.yaml from project root.
@@ -295,195 +475,31 @@ export function readProjectConfig(projectRoot: string): ProjectConfig | null {
     return null; // No config is OK
   }
 
-  let content: string;
   try {
-    content = readFileSync(configPath, 'utf-8');
-  } catch (error) {
-    console.warn(
-      `Failed to read openspec/config.yaml: ${error instanceof Error ? error.message : String(error)}`
-    );
-    return null;
-  }
-
-  // Fork: parse each distinct config CONTENT once per process.
-  //
-  // Upstream reads the config once per command and threads the result down, so
-  // its parse warnings appear once. The fork's `changesDir` and plugin features
-  // legitimately re-read it (`getChangesDir`, `getLoadedPlugins`), which turned
-  // a single malformed-config warning into one per reader. Keying the cache on
-  // the file's content — not just its path — means an edited or newly written
-  // config still re-parses, and still warns, so nothing is silenced.
-  const cacheKey = `${configPath}\u0000${content}`;
-  if (parsedConfigCache.has(cacheKey)) {
-    return parsedConfigCache.get(cacheKey) ?? null;
-  }
-  const parsed = parseProjectConfigContent(content, projectRoot);
-  parsedConfigCache.set(cacheKey, parsed);
-  return parsed;
-}
-
-const parsedConfigCache = new Map<string, ProjectConfig | null>();
-
-function parseProjectConfigContent(
-  content: string,
-  projectRoot: string
-): ProjectConfig | null {
-  try {
-    const raw = parseYaml(content);
+    const content = readFileSync(configPath, 'utf-8');
+    const raw = parseConfigYaml(content);
 
     if (!raw || typeof raw !== 'object') {
       console.warn(`openspec/config.yaml is not a valid YAML object`);
       return null;
     }
 
-    const config: Partial<ProjectConfig> = {};
-
-    // Parse schema field using Zod
-    const schemaField = z.string().min(1);
-    const schemaResult = schemaField.safeParse(raw.schema);
-    if (schemaResult.success) {
-      config.schema = schemaResult.data;
-    } else if (raw.schema !== undefined) {
-      console.warn(`Invalid 'schema' field in config (must be non-empty string)`);
-    }
-
-    // Parse changesDir field
-    if (raw.changesDir !== undefined) {
-      const changesDirField = z.string().min(1);
-      const changesDirResult = changesDirField.safeParse(raw.changesDir);
-      if (changesDirResult.success) {
-        config.changesDir = changesDirResult.data;
-      } else {
-        console.warn(`Invalid 'changesDir' field in config (must be non-empty string)`);
-      }
-    }
-
-    // Parse context field with size limit
-    if (raw.context !== undefined) {
-      const contextField = z.string();
-      const contextResult = contextField.safeParse(raw.context);
-
-      if (contextResult.success) {
-        const contextSize = Buffer.byteLength(contextResult.data, 'utf-8');
-        if (contextSize > MAX_CONTEXT_SIZE) {
-          console.warn(
-            `Context too large (${(contextSize / 1024).toFixed(1)}KB, limit: ${MAX_CONTEXT_SIZE / 1024}KB)`
-          );
-          console.warn(`Ignoring context field`);
-        } else {
-          config.context = contextResult.data;
-        }
-      } else {
-        console.warn(`Invalid 'context' field in config (must be string)`);
-      }
-    }
-
-    // Parse rules field using Zod
-    if (raw.rules !== undefined) {
-      const rulesField = z.record(z.string(), z.array(z.string()));
-
-      // First check if it's an object structure (guard against null since typeof null === 'object')
-      if (typeof raw.rules === 'object' && raw.rules !== null && !Array.isArray(raw.rules)) {
-        // Artifact ids are intentionally not restricted to the built-in naming
-        // convention, so keys such as "constructor" remain valid for custom
-        // schemas. A null-prototype map preserves those keys as data without
-        // letting "__proto__" mutate the lookup object's prototype.
-        const parsedRules: Record<string, string[]> = Object.create(null);
-        let hasValidRules = false;
-
-        for (const [artifactId, rules] of Object.entries(raw.rules)) {
-          const rulesArrayResult = z.array(z.string()).safeParse(rules);
-
-          if (rulesArrayResult.success) {
-            // Filter out empty strings
-            const validRules = rulesArrayResult.data.filter((r) => r.length > 0);
-            if (validRules.length > 0) {
-              parsedRules[artifactId] = validRules;
-              hasValidRules = true;
-            }
-            if (validRules.length < rulesArrayResult.data.length) {
-              console.warn(
-                `Some rules for '${artifactId}' are empty strings, ignoring them`
-              );
-            }
-          } else {
-            console.warn(
-              `Rules for '${artifactId}' must be an array of strings, ignoring this artifact's rules`
-            );
-          }
-        }
-
-        if (hasValidRules) {
-          config.rules = parsedRules;
-        }
-      } else {
-        console.warn(`Invalid 'rules' field in config (must be object)`);
-      }
-    }
-
-    // Parse plugins field (string array)
-    // A bare `plugins:` (every entry commented out) parses as null: no plugins,
-    // not an invalid field. readPluginWhitelist agrees.
-    if (raw.plugins !== undefined && raw.plugins !== null) {
-      if (Array.isArray(raw.plugins)) {
-        const validPlugins: string[] = [];
-        for (let i = 0; i < raw.plugins.length; i++) {
-          if (typeof raw.plugins[i] === 'string' && raw.plugins[i].length > 0) {
-            validPlugins.push(raw.plugins[i]);
-          } else {
-            console.warn(
-              `Invalid element at index ${i} in 'plugins' array (must be non-empty string), ignoring`
-            );
-          }
-        }
-        if (validPlugins.length > 0) {
-          config.plugins = validPlugins;
-        }
-      } else {
-        console.warn(`Invalid 'plugins' field in config (must be array of strings)`);
-      }
-    }
-
-    // Parse plugin_config field (record of plugin name → config object)
-    if (raw.plugin_config !== undefined) {
-      if (typeof raw.plugin_config === 'object' && raw.plugin_config !== null && !Array.isArray(raw.plugin_config)) {
-        const parsedPluginConfig: Record<string, Record<string, unknown>> = {};
-        for (const [pluginName, pluginConf] of Object.entries(raw.plugin_config)) {
-          if (typeof pluginConf === 'object' && pluginConf !== null && !Array.isArray(pluginConf)) {
-            parsedPluginConfig[pluginName] = pluginConf as Record<string, unknown>;
-          } else {
-            console.warn(
-              `Invalid config for plugin '${pluginName}' (must be object), ignoring`
-            );
-          }
-        }
-        if (Object.keys(parsedPluginConfig).length > 0) {
-          config.plugin_config = parsedPluginConfig;
-        }
-      } else {
-        console.warn(`Invalid 'plugin_config' field in config (must be object)`);
-      }
-    }
-
-    const operations = parseOperations(raw.operations);
-    if (operations) {
-      config.operations = operations;
-    }
+    const config: Partial<ProjectConfig> = parseSettings(raw, (message) => console.warn(message));
 
     const references = parseDeclarationList(raw.references);
     if (references) {
       config.references = references;
     }
 
-    // Parse store pointer field: a string, or dropped with a warning.
+    // Parse store pointer field: an id or a valid map, or dropped with a warning.
     // (Root resolution does NOT use this parse — it uses readStorePointer
     // below, which errors on malformed pointers instead of dropping.)
     if (raw.store !== undefined) {
-      if (typeof raw.store === 'string') {
-        config.store = raw.store;
+      if (parseStoreDeclaration(raw.store).kind === 'ok') {
+        config.store = raw.store as ProjectConfig['store'];
       } else {
         console.warn(
-          `Warning: ignoring invalid store: field in ${configPathForWarnings(projectRoot)} (must be a single store id string).`
+          `Warning: ignoring invalid store: field in ${configPathForWarnings(projectRoot)} (must be a store id, or a map with id and checkout).`
         );
       }
     }
@@ -506,6 +522,15 @@ function parseProjectConfigContent(
       }
     }
 
+    // Parse skillsScope: the team's choice of where this project's skills live.
+    if (raw.skillsScope !== undefined) {
+      if (raw.skillsScope === 'project' || raw.skillsScope === 'global') {
+        config.skillsScope = raw.skillsScope;
+      } else {
+        console.warn(`Invalid 'skillsScope' field in config (must be "project" or "global")`);
+      }
+    }
+
     // Return partial config even if some fields failed
     return Object.keys(config).length > 0 ? (config as ProjectConfig) : null;
   } catch (error) {
@@ -513,6 +538,34 @@ function parseProjectConfigContent(
       `Warning: could not parse ${configPathForWarnings(projectRoot)} (${error instanceof Error ? error.message.split('\n')[0] : String(error)}); ignoring it.`
     );
     return null;
+  }
+}
+
+/**
+ * Warning-silent check for a config file that cannot be read or is not valid
+ * YAML at all. `readProjectConfig` ignores such a file with a warning, so
+ * `validate` uses this to fail instead and give CI a non-zero exit (#1892).
+ */
+export function readConfigParseError(
+  projectRoot: string
+): { kind: 'read' | 'parse'; filePath: string; message: string } | null {
+  const filePath = resolveConfigFilePath(projectRoot);
+  if (filePath === null) {
+    return null;
+  }
+  const firstLine = (error: unknown) =>
+    error instanceof Error ? error.message.split('\n')[0] : String(error);
+  let content: string;
+  try {
+    content = readFileSync(filePath, 'utf-8');
+  } catch (error) {
+    return { kind: 'read', filePath, message: firstLine(error) };
+  }
+  try {
+    parseConfigYaml(content);
+    return null;
+  } catch (error) {
+    return { kind: 'parse', filePath, message: firstLine(error) };
   }
 }
 
@@ -626,15 +679,54 @@ export function suggestSchemas(
 // Store pointer (declared default store)
 // -----------------------------------------------------------------------------
 
+export type StoreCheckoutMode = 'shared' | 'dedicated';
+export type StorePointerMalformed = 'unparseable' | 'non_string' | 'invalid_map';
+
 export interface StorePointerRead {
-  /** The declared store id, when present and a string. */
+  /** The declared store id, when present and valid. */
   value?: string;
   /** Set when the pointer cannot be trusted: the config file could not be
-   * read as YAML, or the store key is present but not a string. An empty
-   * or comments-only config is NOT malformed - it simply has no pointer. */
-  malformed?: 'unparseable' | 'non_string';
+   * read as YAML, or the store key is present but is neither an id nor a
+   * valid map. An empty or comments-only config is NOT malformed - it simply
+   * has no pointer. */
+  malformed?: StorePointerMalformed;
+  /**
+   * Which checkout of the declared store this project uses. `dedicated`
+   * requires a binding for this project directory (see store/binding.ts).
+   * Absent means `shared`: the globally registered checkout.
+   */
+  checkout?: StoreCheckoutMode;
   /** Absolute path of the config file actually read, or null when none exists. */
   filePath: string | null;
+}
+
+export type StoreDeclaration =
+  | { kind: 'ok'; id: string; checkout?: StoreCheckoutMode }
+  | { kind: 'non_string' }
+  | { kind: 'invalid_map' };
+
+/**
+ * The two shapes of `store:`. A plain id means the registered checkout. The
+ * map form keeps store settings under `store:`, and a CLI that predates it
+ * refuses the map instead of quietly using the shared checkout. Strict: an
+ * unknown key or value is an error, never a default.
+ */
+export function parseStoreDeclaration(value: unknown): StoreDeclaration {
+  if (typeof value === 'string') {
+    return { kind: 'ok', id: value };
+  }
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    return { kind: 'non_string' };
+  }
+  const { id, checkout, ...unknown } = value as Record<string, unknown>;
+  if (
+    typeof id !== 'string' ||
+    Object.keys(unknown).length > 0 ||
+    (checkout !== undefined && checkout !== 'shared' && checkout !== 'dedicated')
+  ) {
+    return { kind: 'invalid_map' };
+  }
+  return { kind: 'ok', id, ...(checkout ? { checkout } : {}) };
 }
 
 /**
@@ -651,7 +743,7 @@ export function readStorePointer(projectRoot: string): StorePointerRead {
   }
 
   try {
-    const raw = parseYaml(readFileSync(configPath, 'utf-8'));
+    const raw = parseConfigYaml(readFileSync(configPath, 'utf-8'));
     // Empty, comments-only, or non-mapping configs carry no pointer;
     // they are imperfect, not malformed (readProjectConfig owns the
     // field warnings for those).
@@ -662,62 +754,21 @@ export function readStorePointer(projectRoot: string): StorePointerRead {
     if (value === undefined) {
       return { filePath: configPath };
     }
-    if (typeof value === 'string') {
-      return { value, filePath: configPath };
+    const declaration = parseStoreDeclaration(value);
+    if (declaration.kind !== 'ok') {
+      return { malformed: declaration.kind, filePath: configPath };
     }
-    return { malformed: 'non_string', filePath: configPath };
+    return {
+      value: declaration.id,
+      ...(declaration.checkout ? { checkout: declaration.checkout } : {}),
+      filePath: configPath,
+    };
   } catch {
     return { malformed: 'unparseable', filePath: configPath };
   }
 }
 
 /** Shared .yaml/.yml probe used by readProjectConfig and readStorePointer. */
-/**
- * The `plugins:` whitelist as generation needs it: the valid names, plus a
- * description of anything that kept the whitelist from being read exactly as
- * written. readProjectConfig degrades each of these to a warning and "no
- * plugins" (right for read-only commands); skill and command generation must
- * not, because rendering without a whitelisted plugin's overlays overwrites
- * its customised output with base text.
- *
- * Problems: the config exists but cannot be read, is not valid YAML, is not a
- * mapping, has `plugins` that is not a list, or lists a non-string or empty
- * entry. A missing config, or one without `plugins`, is not a problem.
- */
-export function readPluginWhitelist(projectRoot: string): { plugins: string[]; problem: string | null } {
-  const configPath = resolveConfigFilePath(projectRoot);
-  if (configPath === null) return { plugins: [], problem: null };
-  const where = path.relative(projectRoot, configPath) || configPath;
-
-  let raw: unknown;
-  try {
-    raw = parseYaml(readFileSync(configPath, 'utf-8'));
-  } catch (error) {
-    const reason = error instanceof Error ? error.message.split('\n')[0] : String(error);
-    return { plugins: [], problem: `${where} could not be read or parsed as YAML (${reason}), so its plugins whitelist is unknown` };
-  }
-  if (raw === null || raw === undefined) return { plugins: [], problem: null };
-  if (typeof raw !== 'object' || Array.isArray(raw)) {
-    return { plugins: [], problem: `${where} is not a YAML mapping, so its plugins whitelist is unknown` };
-  }
-
-  const listed = (raw as Record<string, unknown>).plugins;
-  if (listed === undefined || listed === null) return { plugins: [], problem: null };
-  if (!Array.isArray(listed)) {
-    return { plugins: [], problem: `'plugins' in ${where} must be a list of plugin names` };
-  }
-  const plugins = listed.filter((entry): entry is string => typeof entry === 'string' && entry.length > 0);
-  const invalid = listed
-    .map((entry, index) => ({ entry, index }))
-    .filter(({ entry }) => typeof entry !== 'string' || entry.length === 0);
-  const problem = invalid.length > 0
-    ? `'plugins' in ${where} has invalid entr${invalid.length === 1 ? 'y' : 'ies'} at index ${invalid
-        .map(({ index }) => index)
-        .join(', ')} (each must be a non-empty plugin name)`
-    : null;
-  return { plugins, problem };
-}
-
 export function resolveConfigFilePath(projectRoot: string): string | null {
   const yamlPath = path.join(projectRoot, 'openspec', 'config.yaml');
   if (existsSync(yamlPath)) {
@@ -728,14 +779,34 @@ export function resolveConfigFilePath(projectRoot: string): string | null {
 }
 
 /** Human rendering of a malformed pointer reason, shared by every surface. */
-export function storePointerProblem(reason: 'unparseable' | 'non_string'): string {
-  return reason === 'unparseable'
-    ? 'the config file could not be read as YAML'
-    : 'the store key must be a single store id string';
+export function storePointerProblem(reason: StorePointerMalformed): string {
+  switch (reason) {
+    case 'unparseable':
+      return 'the config file could not be read as YAML';
+    case 'non_string':
+      return 'the store key must be a store id, or a map with id and checkout';
+    case 'invalid_map':
+      return "a store map needs an id, and may only add checkout set to 'shared' or 'dedicated'";
+  }
+}
+
+/** The edit that repairs a malformed pointer, shared by every surface. */
+export function storePointerFix(reason: StorePointerMalformed, filePath: string): string {
+  switch (reason) {
+    case 'unparseable':
+      return `Fix the YAML syntax in ${filePath}.`;
+    case 'non_string':
+      return `Edit ${filePath} so the store key is a registered store id, or remove it.`;
+    case 'invalid_map':
+      return `Edit ${filePath} so store is an id, or a map with id and an optional checkout ('shared' or 'dedicated').`;
+  }
 }
 
 export interface OpenSpecDirClassification {
-  /** True when openspec/specs or openspec/changes exists as a directory. */
+  /**
+   * True when openspec/specs or openspec/changes exists as a directory
+   * that is not itself a store root.
+   */
   hasPlanningShape: boolean;
   pointer: StorePointerRead;
 }
@@ -744,13 +815,22 @@ export interface OpenSpecDirClassification {
  * One classification for "real root vs config-only pointer dir", shared
  * by root resolution and the init pointer guard so they can never
  * disagree (slice 3.2).
+ *
+ * A specs/ or changes/ directory carrying store metadata is a store at
+ * the recommended `~/openspec/<id>` layout whose id is `specs` or
+ * `changes`, not planning content of the directory above it. Counting it
+ * would make $HOME the phantom root the qualifying walk exists to prevent.
  */
 export function classifyOpenSpecDir(projectRoot: string): OpenSpecDirClassification {
   const openspecDir = path.join(projectRoot, 'openspec');
   const hasPlanningShape =
-    isDirectorySync(path.join(openspecDir, 'specs')) ||
-    isDirectorySync(path.join(openspecDir, 'changes'));
+    isPlanningDirectorySync(path.join(openspecDir, 'specs')) ||
+    isPlanningDirectorySync(path.join(openspecDir, 'changes'));
   return { hasPlanningShape, pointer: readStorePointer(projectRoot) };
+}
+
+function isPlanningDirectorySync(candidatePath: string): boolean {
+  return isDirectorySync(candidatePath) && !existsSync(getStoreMetadataPath(candidatePath));
 }
 
 function isDirectorySync(candidatePath: string): boolean {
