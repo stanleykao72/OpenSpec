@@ -49,6 +49,7 @@ import { inspectOpenSpecRoot } from './openspec-root.js';
 import { findRepoPlanningRootSync, type PlanningHome } from './planning-home.js';
 import {
   classifyOpenSpecDir,
+  readProjectConfig,
   storePointerFix,
   storePointerProblem,
   type StorePointerMalformed,
@@ -82,7 +83,7 @@ export interface ResolvedOpenSpecRoot {
   changesDir: string;
   specsDir: string;
   archiveDir: string;
-  defaultSchema: 'spec-driven';
+  defaultSchema: string;
   source: OpenSpecRootSource;
   storeId?: string;
   /** Set when the root is a dedicated checkout: the binding file that named it. */
@@ -151,12 +152,25 @@ function makeRoot(
   source: OpenSpecRootSource,
   storeId?: string
 ): ResolvedOpenSpecRoot {
+  let changesDir = path.join(rootPath, 'openspec', 'changes');
+  let defaultSchema = 'spec-driven';
+  try {
+    const config = readProjectConfig(rootPath);
+    if (config?.changesDir) {
+      changesDir = path.join(rootPath, config.changesDir);
+    }
+    if (config?.schema) {
+      defaultSchema = config.schema;
+    }
+  } catch {
+    // Unreadable config → defaults
+  }
   return {
     path: rootPath,
-    changesDir: path.join(rootPath, 'openspec', 'changes'),
+    changesDir,
     specsDir: path.join(rootPath, 'openspec', 'specs'),
-    archiveDir: path.join(rootPath, 'openspec', 'changes', 'archive'),
-    defaultSchema: 'spec-driven',
+    archiveDir: path.join(changesDir, 'archive'),
+    defaultSchema,
     source,
     ...(storeId ? { storeId } : {}),
   };

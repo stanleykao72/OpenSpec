@@ -36,6 +36,7 @@ import {
   readUnknownChangeMetadataKeys,
 } from '../utils/change-metadata.js';
 import { confirmPrompt, isNonInteractivePromptError } from '../utils/interactive.js';
+import { readProjectConfig } from './project-config.js';
 import { FileSystemUtils } from '../utils/file-system.js';
 import { folderStyleNameProblem } from './id.js';
 import {
@@ -1002,12 +1003,13 @@ async function fingerprintPortableContent(filePath: string): Promise<string> {
 async function assertRetirementAuthorization(
   changeDir: string,
   expectedFingerprint: string,
-  options: { verifyMarker?: boolean } = {}
+  options: { verifyMarker?: boolean; projectRoot?: string } = {}
 ): Promise<void> {
   const metadataPath = path.join(changeDir, METADATA_FILENAME);
   const before = await fingerprintPortableContent(metadataPath);
   const markerStillDeclared =
-    options.verifyMarker === false || readRetireCapabilitiesMarker(changeDir).declared;
+    options.verifyMarker === false ||
+    readRetireCapabilitiesMarker(changeDir, options.projectRoot).declared;
   const after = await fingerprintPortableContent(metadataPath);
   if (
     before !== expectedFingerprint ||
@@ -1362,17 +1364,28 @@ export class ArchiveCommand {
     const changesDir = root.changesDir;
     const archiveDir = root.archiveDir;
     const mainSpecsDir = root.specsDir;
+    const projectRoot = path.resolve(root.path);
 
-    const openspecDir = path.dirname(changesDir);
+    const openspecDir = path.join(root.path, 'openspec');
+    const configuredChangesDir = (() => {
+      try {
+        return readProjectConfig(root.path)?.changesDir;
+      } catch {
+        return undefined;
+      }
+    })();
 
     // openspec/, changes/ and specs/ may be project-owned symlinks to another
     // directory; archive/ may not leave the changes directory it lives in.
-    for (const [allowedDirectory, managedDir, allowLinkedLeaf] of [
+    // When config.changesDir redirects changes outside openspec/, keep guarding
+    // openspecDir, mainSpecsDir and archiveDir without rejecting the configured changesDir.
+    const containmentChecks = [
       [root.path, openspecDir, true],
-      [openspecDir, changesDir, true],
+      ...(configuredChangesDir ? [] : ([[openspecDir, changesDir, true]] as const)),
       [changesDir, archiveDir, false],
       [openspecDir, mainSpecsDir, true],
-    ] as const) {
+    ] as const;
+    for (const [allowedDirectory, managedDir, allowLinkedLeaf] of containmentChecks) {
       try {
         if (allowLinkedLeaf) {
           FileSystemUtils.assertPathWithinAllowingLinkedLeaf(allowedDirectory, managedDir);
@@ -1471,7 +1484,7 @@ export class ArchiveCommand {
         const changeFile = path.join(changeDir, 'proposal.md');
         try {
           await fs.access(changeFile);
-          const changeReport = await validator.validateChange(changeFile);
+          const changeReport = await validator.validateChange(changeFile, { projectRoot });
           // Proposal validation is informative only (do not block archive).
           // `validateChange` parses the change together with its delta specs,
           // so it also raises requirement-level issues under
@@ -1526,7 +1539,7 @@ export class ArchiveCommand {
       // proposal warnings — a gap that predates the marker and is left
       // unchanged here.)
       if (!hasDeltaSpecs) {
-        const marker = readSkipSpecsMarker(changeDir);
+        const marker = readSkipSpecsMarker(changeDir, projectRoot);
         if (marker.invalidReason) {
           hasDeltaSpecs = true;
         } else if (marker.declared) {
@@ -1554,7 +1567,9 @@ export class ArchiveCommand {
         // No mainSpecsDir here on purpose: the scenario-loss check standalone
         // validate runs (#1477) is the same one buildUpdatedSpec enforces a few
         // steps later, and reporting it here would relabel that failure.
-        const deltaReport = await validator.validateChangeDeltaSpecs(changeDir);
+        const deltaReport = await validator.validateChangeDeltaSpecs(changeDir, {
+          markerProjectRoot: projectRoot,
+        });
         if (!deltaReport.valid) {
           hasValidationErrors = true;
           if (!json) {
@@ -1621,7 +1636,7 @@ export class ArchiveCommand {
     }
 
     // Show progress and check for incomplete tasks
-    const progress = await getTaskProgressForChange(changesDir, changeName, path.resolve(changesDir, '..', '..'));
+    const progress = await getTaskProgressForChange(changesDir, changeName, projectRoot);
     if (!json) {
       const status = formatTaskStatus(progress);
       console.log(`Task status: ${status}`);
@@ -1676,7 +1691,7 @@ export class ArchiveCommand {
     // retire a capability at all. An unhonorable marker counts as undeclared,
     // exactly as skip_specs treats one, so metadata the rest of the CLI rejects
     // can never authorise a deletion.
-    const retirementMarker = readRetireCapabilitiesMarker(changeDir);
+    const retirementMarker = readRetireCapabilitiesMarker(changeDir, projectRoot);
     const retirementDeclared = retirementMarker.declared;
     const retirementAuthorizationFingerprint = retirementDeclared
       ? await fingerprintPortableContent(path.join(changeDir, METADATA_FILENAME))
@@ -1805,7 +1820,7 @@ export class ArchiveCommand {
           // delete a requirement added while the prompt was waiting.
           if (prepareError === undefined) {
             try {
-              const currentRetirementMarker = readRetireCapabilitiesMarker(changeDir);
+              const currentRetirementMarker = readRetireCapabilitiesMarker(changeDir, projectRoot);
               if (
                 currentRetirementMarker.declared !== retirementMarker.declared ||
                 currentRetirementMarker.invalidReason !== retirementMarker.invalidReason
@@ -2068,7 +2083,8 @@ export class ArchiveCommand {
                   }
                   await assertRetirementAuthorization(
                     changeDir,
-                    retirementAuthorizationFingerprint
+                    retirementAuthorizationFingerprint,
+                    { projectRoot }
                   );
                   if (
                     (await fingerprintSpecInputs(p.update)) !==
@@ -2083,7 +2099,8 @@ export class ArchiveCommand {
                 verifyDisplaced: async (displacedPath) => {
                   await assertRetirementAuthorization(
                     changeDir,
-                    retirementAuthorizationFingerprint!
+                    retirementAuthorizationFingerprint!,
+                    { projectRoot }
                   );
                   if (
                     (await fingerprintMovablePath(displacedPath)) !==
@@ -2204,7 +2221,8 @@ export class ArchiveCommand {
             if (hasRetirements) {
               await assertRetirementAuthorization(
                 changeDir,
-                retirementAuthorizationFingerprint!
+                retirementAuthorizationFingerprint!,
+                { projectRoot }
               );
             }
             // update.source is canonical (symlinks resolved), so measure it from
@@ -2226,7 +2244,8 @@ export class ArchiveCommand {
                 if (stagedSource) {
                   await assertRetirementAuthorization(
                     stagedSource,
-                    retirementAuthorizationFingerprint!
+                    retirementAuthorizationFingerprint!,
+                    { projectRoot }
                   );
                 }
               }

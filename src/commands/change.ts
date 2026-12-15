@@ -11,6 +11,7 @@ import type { RootOutput } from '../core/root-selection.js';
 import { loadChangePreset } from '../utils/change-metadata.js';
 import { isInteractive } from '../utils/interactive.js';
 import { getActiveChangeIds } from '../utils/item-discovery.js';
+import { getChangesDir } from '../utils/change-utils.js';
 import {
   describeNestedChange,
   findNestedChangesIn,
@@ -76,7 +77,7 @@ export class ChangeCommand {
   }
 
   private getChangesPath(): string {
-    return path.join(this.rootPath ?? process.cwd(), 'openspec', 'changes');
+    return getChangesDir(this.rootPath ?? process.cwd());
   }
 
   // Main specs resolve against the same root as changes, so `--diff` reads the
@@ -438,7 +439,7 @@ export class ChangeCommand {
    * - JSON: array of { id, title, deltaCount, taskStatus }, sorted by id
    */
   async list(options?: { json?: boolean; long?: boolean }): Promise<void> {
-    const changesPath = path.join(process.cwd(), 'openspec', 'changes');
+    const changesPath = getChangesDir(process.cwd());
     
     // Same directory-based resolution as `openspec list`, the command this
     // deprecated alias points users at. Every output path below already
@@ -524,7 +525,7 @@ export class ChangeCommand {
 
   async validate(changeName?: string, options?: { strict?: boolean; json?: boolean; noInteractive?: boolean }): Promise<void> {
     await this.preparePresets(options?.json);
-    const changesPath = path.join(process.cwd(), 'openspec', 'changes');
+    const changesPath = getChangesDir(process.cwd());
     
     if (!changeName) {
       const canPrompt = isInteractive(options);
@@ -561,10 +562,8 @@ export class ChangeCommand {
 
     const validator = new Validator(options?.strict || false);
     const report = await validator.validateChangeDeltaSpecs(changeDir, {
-      // Derived from changesPath so the main specs come from the same root the
-      // change itself was resolved against.
-      mainSpecsDir: path.join(path.dirname(changesPath), 'specs'),
-      projectRoot: path.dirname(path.dirname(changesPath)),
+      mainSpecsDir: path.join(process.cwd(), 'openspec', 'specs'),
+      projectRoot: process.cwd(),
     });
     
     if (options?.json) {

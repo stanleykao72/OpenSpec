@@ -24,6 +24,7 @@ import {
   type PlanningHomeSummary,
 } from '../change-status-policy.js';
 import { readProjectConfig, validateConfigRules, type ProjectConfig } from '../project-config.js';
+import { getChangesDir } from '../../utils/change-utils.js';
 import type { ReferenceIndexEntry } from '../references.js';
 import type { PlanningHome } from '../planning-home.js';
 import type { Preset } from '../presets/preset.js';
@@ -298,7 +299,7 @@ export function loadChangeContext(
   options: LoadChangeContextOptions = {}
 ): ChangeContext {
   const changeDir = FileSystemUtils.canonicalizeExistingPath(
-    options.changeDir ?? path.join(projectRoot, 'openspec', 'changes', changeName)
+    options.changeDir ?? path.join(getChangesDir(projectRoot), changeName)
   );
 
   const preset = loadChangePreset(changeDir, projectRoot); // First, for its clearer errors.

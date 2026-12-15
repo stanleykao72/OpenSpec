@@ -2,6 +2,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import chalk from 'chalk';
 import { getTaskProgressForChange, formatTaskStatus } from '../utils/task-progress.js';
+import { getChangesDir } from '../utils/change-utils.js';
 import { MarkdownParser } from './parsers/markdown-parser.js';
 import { discoverSpecFiles } from '../utils/spec-discovery.js';
 import { loadChangeContext, formatChangeStatus, type ChangeStatus } from './artifact-graph/index.js';
@@ -93,8 +94,8 @@ export class ViewCommand {
     active: Array<{ name: string; progress: { total: number; completed: number }; workflowStatus?: ChangeStatus }>;
     completed: Array<{ name: string }>;
   }> {
-    const changesDir = path.join(openspecDir, 'changes');
     const projectRoot = path.dirname(openspecDir);
+    const changesDir = getChangesDir(projectRoot);
 
     if (!fs.existsSync(changesDir)) {
       return { draft: [], active: [], completed: [] };

@@ -38,6 +38,14 @@ export const ProjectConfigSchema = z.object({
     .min(1)
     .describe('The workflow schema to use (e.g., "spec-driven")'),
 
+  // Optional: custom directory for changes (relative to project root)
+  // Default: "openspec/changes"
+  changesDir: z
+    .string()
+    .min(1)
+    .optional()
+    .describe('Custom directory for changes, relative to project root'),
+
   // Optional: project context (injected into all artifact instructions)
   // Max size: 50KB (enforced during parsing)
   context: z
@@ -485,6 +493,15 @@ export function readProjectConfig(projectRoot: string): ProjectConfig | null {
     }
 
     const config: Partial<ProjectConfig> = parseSettings(raw, (message) => console.warn(message));
+
+    if (raw.changesDir !== undefined) {
+      const changesDirResult = z.string().min(1).safeParse(raw.changesDir);
+      if (changesDirResult.success) {
+        config.changesDir = changesDirResult.data;
+      } else {
+        console.warn(`Invalid 'changesDir' field in config (must be non-empty string)`);
+      }
+    }
 
     const references = parseDeclarationList(raw.references);
     if (references) {

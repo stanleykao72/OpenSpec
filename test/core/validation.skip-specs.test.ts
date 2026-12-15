@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { promises as fs } from 'fs';
+import { promises as fs, promises as fsPromises } from 'fs';
+import os from 'os';
 import path from 'path';
 import { Validator } from '../../src/core/validation/validator.js';
 
@@ -154,7 +155,7 @@ describe('Validator skip_specs handling', () => {
     expect(report.valid).toBe(false);
     const msg = report.issues.map(i => i.message).join('\n');
     expect(msg).toContain('skip_specs is set but .openspec.yaml is not valid change metadata');
-    expect(msg).toContain('Change must have at least one delta');
+    expect(msg).not.toContain('set "skip_specs: true"');
   });
 
   it('does not honor skip_specs when the schema does not resolve', async () => {
@@ -173,7 +174,7 @@ describe('Validator skip_specs handling', () => {
     const msg = report.issues.map(i => i.message).join('\n');
     expect(msg).toContain('skip_specs is set but .openspec.yaml is not valid change metadata');
     expect(msg).toContain("unknown schema 'does-not-exist'");
-    expect(msg).toContain('Change must have at least one delta');
+    expect(msg).not.toContain('set "skip_specs: true"');
   });
 
   it('honors skip_specs when the marker names a project-local schema', async () => {
@@ -331,7 +332,7 @@ describe('Validator skip_specs handling', () => {
     expect(msg).toContain('cannot be read');
   });
 
-  it('validateChange keeps the no-deltas error when the marker names an unknown schema', async () => {
+  it('validateChange drops the no-deltas error when the marker names an unknown schema', async () => {
     await fs.writeFile(path.join(testDir, 'proposal.md'), PROPOSAL);
     await fs.writeFile(
       path.join(testDir, '.openspec.yaml'),
@@ -343,11 +344,11 @@ describe('Validator skip_specs handling', () => {
 
     expect(report.valid).toBe(false);
     const msg = report.issues.map(i => i.message).join('\n');
-    expect(msg).toContain('Change must have at least one delta');
+    expect(msg).not.toContain('Change must have at least one delta');
     expect(msg).toContain("unknown schema 'does-not-exist'");
   });
 
-  it('validateChange keeps the no-deltas error when the marker metadata is invalid', async () => {
+  it('validateChange drops the no-deltas error when the marker metadata is invalid', async () => {
     await fs.writeFile(path.join(testDir, 'proposal.md'), PROPOSAL);
     await fs.writeFile(path.join(testDir, '.openspec.yaml'), 'skip_specs: true\n');
 
@@ -356,7 +357,7 @@ describe('Validator skip_specs handling', () => {
 
     expect(report.valid).toBe(false);
     const msg = report.issues.map(i => i.message).join('\n');
-    expect(msg).toContain('Change must have at least one delta');
+    expect(msg).not.toContain('Change must have at least one delta');
     // Both validate paths explain why the marker was not honored.
     expect(msg).toContain('skip_specs is set but .openspec.yaml is not valid change metadata');
   });
@@ -449,5 +450,98 @@ describe('Validator skip_specs handling', () => {
     expect(report.valid).toBe(true);
     const msg = report.issues.map(i => i.message).join('\n');
     expect(msg).not.toContain('Change must have at least one delta');
+  });
+});
+
+describe('Validator skip_specs contradictory advice', () => {
+  const testDir = path.join(process.cwd(), 'test-validation-skip-specs-advice-tmp');
+
+  beforeEach(async () => {
+    await fs.mkdir(testDir, { recursive: true });
+  });
+
+  afterEach(async () => {
+    await fs.rm(testDir, { recursive: true, force: true });
+  });
+
+  it('does not tell the author to set a marker they already set', async () => {
+    await fs.writeFile(
+      path.join(testDir, '.openspec.yaml'),
+      'schema: definitely-not-a-schema\nskip_specs: true\n'
+    );
+
+    const validator = new Validator();
+    const report = await validator.validateChangeDeltaSpecs(testDir);
+
+    const msg = report.issues.map(i => i.message).join('\n');
+    expect(msg).toContain('is not valid change metadata');
+    expect(msg).not.toContain('set "skip_specs: true"');
+    expect(report.valid).toBe(false);
+    expect(report.issues.some(i => i.level === 'ERROR')).toBe(true);
+  });
+});
+
+describe('marker verdict agrees across validate and archive call shapes', () => {
+  let tempDir: string;
+  let projectRoot: string;
+  let changeDir: string;
+
+  const LOCAL_SCHEMA = 'fixture-schema';
+
+  beforeEach(async () => {
+    tempDir = await fsPromises.mkdtemp(
+      path.join(os.tmpdir(), 'openspec-marker-surfaces-')
+    );
+    projectRoot = path.join(tempDir, 'project');
+    changeDir = path.join(tempDir, 'store', 'changes', 'a-change');
+    await fsPromises.mkdir(changeDir, { recursive: true });
+
+    const schemaDir = path.join(projectRoot, 'openspec', 'schemas', LOCAL_SCHEMA);
+    await fsPromises.mkdir(schemaDir, { recursive: true });
+    await fsPromises.writeFile(
+      path.join(projectRoot, 'openspec', 'config.yaml'),
+      'changesDir: "../store/changes"\n'
+    );
+    await fsPromises.writeFile(
+      path.join(schemaDir, 'schema.yaml'),
+      [
+        `name: ${LOCAL_SCHEMA}`,
+        'version: 1',
+        'description: Fixture project-local schema',
+        'artifacts:',
+        '  - id: notes',
+        '    generates: notes.md',
+        '    description: Fixture artifact',
+        '    template: notes.md',
+        '',
+      ].join('\n')
+    );
+    await fsPromises.writeFile(
+      path.join(changeDir, '.openspec.yaml'),
+      `schema: ${LOCAL_SCHEMA}\nskip_specs: true\n`
+    );
+  });
+
+  afterEach(async () => {
+    await fsPromises.rm(tempDir, { recursive: true, force: true });
+  });
+
+  it("honors the marker through archive's call shape", async () => {
+    const validator = new Validator();
+    const report = await validator.validateChangeDeltaSpecs(changeDir, {
+      markerProjectRoot: projectRoot,
+    });
+
+    expect(report.valid).toBe(true);
+    expect(report.issues.some(i => i.level === 'ERROR')).toBe(false);
+    expect(report.issues.find(i => i.level === 'INFO')?.message).toContain(
+      'skip_specs'
+    );
+  });
+
+  it('refuses the same marker when no root is supplied', async () => {
+    const validator = new Validator();
+    const report = await validator.validateChangeDeltaSpecs(changeDir);
+    expect(report.valid).toBe(false);
   });
 });

@@ -3,6 +3,7 @@ import path from 'path';
 import { getTaskProgressForChange, formatTaskStatus } from '../utils/task-progress.js';
 import { readFileSync, type Dirent } from 'fs';
 import { MarkdownParser } from './parsers/markdown-parser.js';
+import { getChangesDir } from '../utils/change-utils.js';
 import type { RootOutput } from './root-selection.js';
 import { discoverSpecFiles } from '../utils/spec-discovery.js';
 import {
@@ -132,7 +133,7 @@ export class ListCommand {
     }
 
     if (mode === 'changes') {
-      const changesDir = path.join(targetPath, 'openspec', 'changes');
+      const changesDir = getChangesDir(path.resolve(targetPath));
       const archiveDir = path.join(changesDir, 'archive');
       const includeArchived = archived || all;
 

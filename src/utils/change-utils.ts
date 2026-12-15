@@ -12,6 +12,28 @@ import { isSpecsArtifactPath } from '../core/artifact-graph/outputs.js';
 import type { ChangeMetadata } from '../core/change-metadata/index.js';
 
 const DEFAULT_SCHEMA = 'spec-driven';
+const DEFAULT_CHANGES_DIR = path.join('openspec', 'changes');
+
+/**
+ * Returns the changes directory path for a project.
+ *
+ * Reads `changesDir` from `openspec/config.yaml` if set,
+ * otherwise falls back to the default `openspec/changes`.
+ *
+ * @param projectRoot - The root directory of the project
+ * @returns Absolute path to the changes directory
+ */
+export function getChangesDir(projectRoot: string): string {
+  try {
+    const config = readProjectConfig(projectRoot);
+    if (config?.changesDir) {
+      return path.join(projectRoot, config.changesDir);
+    }
+  } catch {
+    // If config read fails, use default
+  }
+  return path.join(projectRoot, DEFAULT_CHANGES_DIR);
+}
 
 /**
  * Options for creating a change.
@@ -182,7 +204,7 @@ export async function createChange(
   // none exists. The config records the PROJECT default schema, never
   // a one-change --schema override.
   const openspecDir = path.join(projectRoot, 'openspec');
-  const changesDir = options.changesDir ?? path.join(openspecDir, 'changes');
+  const changesDir = options.changesDir ?? getChangesDir(projectRoot);
   const changeDir = path.join(changesDir, name);
   await FileSystemUtils.createDirectory(changesDir);
   // Only the caller that creates the change may report a successful scaffold.

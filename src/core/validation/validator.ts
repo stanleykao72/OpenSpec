@@ -107,7 +107,10 @@ export class Validator {
     return this.createReport(issues);
   }
 
-  async validateChange(filePath: string): Promise<ValidationReport> {
+  async validateChange(
+    filePath: string,
+    options: { projectRoot?: string } = {}
+  ): Promise<ValidationReport> {
     const issues: ValidationIssue[] = [];
     const changeName = this.extractNameFromPath(filePath);
     try {
@@ -119,7 +122,7 @@ export class Validator {
 
       const result = ChangeSchema.safeParse(change);
 
-      const marker = readSkipSpecsMarker(changeDir);
+      const marker = readSkipSpecsMarker(changeDir, options.projectRoot);
       if (marker.invalidReason) {
         issues.push({ level: 'ERROR', path: METADATA_FILENAME, message: this.formatInvalidMarkerMessage(marker.invalidReason) });
       }
@@ -130,7 +133,7 @@ export class Validator {
         // conflict is validateChangeDeltaSpecs's job, and every caller of
         // this proposal-level pass (archive's non-blocking warnings) pairs
         // it with that gate.
-        if (marker.declared) {
+        if (marker.declared || marker.invalidReason) {
           zodIssues = zodIssues.filter(
             issue => !issue.message.startsWith(VALIDATION_MESSAGES.CHANGE_NO_DELTAS)
           );
@@ -174,7 +177,7 @@ export class Validator {
    */
   async validateChangeDeltaSpecs(
     changeDir: string,
-    options: { mainSpecsDir?: string; projectRoot?: string } = {}
+    options: { mainSpecsDir?: string; projectRoot?: string; markerProjectRoot?: string } = {}
   ): Promise<ValidationReport> {
     const issues: ValidationIssue[] = [];
     const specsDir = path.join(changeDir, 'specs');
@@ -524,7 +527,10 @@ export class Validator {
       });
     }
 
-    const marker = readSkipSpecsMarker(changeDir);
+    const marker = readSkipSpecsMarker(
+      changeDir,
+      options.markerProjectRoot ?? options.projectRoot
+    );
     if (marker.invalidReason) {
       issues.push({ level: 'ERROR', path: METADATA_FILENAME, message: this.formatInvalidMarkerMessage(marker.invalidReason) });
     }
@@ -565,7 +571,7 @@ export class Validator {
     if (totalDeltas === 0 && !hasRootLevelSpec && unreadDeltaFiles.length === 0) {
       if (skipSpecs && !specsDirHasFiles) {
         issues.push({ level: 'INFO', path: 'file', message: VALIDATION_MESSAGES.CHANGE_SKIP_SPECS_ACCEPTED });
-      } else if (!skipSpecs) {
+      } else if (!skipSpecs && !marker.invalidReason) {
         issues.push({ level: 'ERROR', path: 'file', message: this.enrichTopLevelError('change', VALIDATION_MESSAGES.CHANGE_NO_DELTAS) });
       }
     }

@@ -1,6 +1,7 @@
 import { promises as fs } from 'fs';
 import path from 'path';
 import { discoverSpecFiles } from './spec-discovery.js';
+import { getChangesDir } from './change-utils.js';
 
 /**
  * Returns the ids of active changes: every directory under openspec/changes/
@@ -14,7 +15,7 @@ import { discoverSpecFiles } from './spec-discovery.js';
  * all (#1161).
  */
 export async function getActiveChangeIds(root: string = process.cwd()): Promise<string[]> {
-  const changesPath = path.join(root, 'openspec', 'changes');
+  const changesPath = getChangesDir(root);
   try {
     const entries = await fs.readdir(changesPath, { withFileTypes: true });
     return entries
@@ -41,7 +42,7 @@ export async function getSpecIds(root: string = process.cwd()): Promise<string[]
  * gating on it hid those entries from shell completion.
  */
 export async function getArchivedChangeIds(root: string = process.cwd()): Promise<string[]> {
-  const archivePath = path.join(root, 'openspec', 'changes', 'archive');
+  const archivePath = path.join(getChangesDir(root), 'archive');
   try {
     const entries = await fs.readdir(archivePath, { withFileTypes: true });
     return entries
