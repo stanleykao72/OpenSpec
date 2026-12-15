@@ -1,7 +1,7 @@
 import { promises as fs } from 'fs';
 import path from 'path';
 import { discoverSpecFiles } from './spec-discovery.js';
-import { getChangesDir } from './change-utils.js';
+import { getChangesDir } from './changes-dir.js';
 
 /**
  * Returns the ids of active changes: every directory under openspec/changes/

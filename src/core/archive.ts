@@ -36,7 +36,7 @@ import {
   readUnknownChangeMetadataKeys,
 } from '../utils/change-metadata.js';
 import { confirmPrompt, isNonInteractivePromptError } from '../utils/interactive.js';
-import { readProjectConfig } from './project-config.js';
+import { readChangesDirSilent } from '../utils/changes-dir.js';
 import { FileSystemUtils } from '../utils/file-system.js';
 import { folderStyleNameProblem } from './id.js';
 import {
@@ -1367,13 +1367,7 @@ export class ArchiveCommand {
     const projectRoot = path.resolve(root.path);
 
     const openspecDir = path.join(root.path, 'openspec');
-    const configuredChangesDir = (() => {
-      try {
-        return readProjectConfig(root.path)?.changesDir;
-      } catch {
-        return undefined;
-      }
-    })();
+    const configuredChangesDir = readChangesDirSilent(root.path);
 
     // openspec/, changes/ and specs/ may be project-owned symlinks to another
     // directory; archive/ may not leave the changes directory it lives in.

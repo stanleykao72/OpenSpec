@@ -49,12 +49,12 @@ import { inspectOpenSpecRoot } from './openspec-root.js';
 import { findRepoPlanningRootSync, type PlanningHome } from './planning-home.js';
 import {
   classifyOpenSpecDir,
-  readProjectConfig,
   storePointerFix,
   storePointerProblem,
   type StorePointerMalformed,
   type StorePointerRead,
 } from './project-config.js';
+import { readChangesDirSilent, readSchemaSilent } from '../utils/changes-dir.js';
 import { getGlobalConfig } from './global-config.js';
 import { isPresetError } from './presets/errors.js';
 import { assertPointerLinksNoPresets, prepareLinkedPresets } from './presets/project.js';
@@ -152,19 +152,11 @@ function makeRoot(
   source: OpenSpecRootSource,
   storeId?: string
 ): ResolvedOpenSpecRoot {
-  let changesDir = path.join(rootPath, 'openspec', 'changes');
-  let defaultSchema = 'spec-driven';
-  try {
-    const config = readProjectConfig(rootPath);
-    if (config?.changesDir) {
-      changesDir = path.join(rootPath, config.changesDir);
-    }
-    if (config?.schema) {
-      defaultSchema = config.schema;
-    }
-  } catch {
-    // Unreadable config → defaults
-  }
+  const configuredChangesDir = readChangesDirSilent(rootPath);
+  const changesDir = configuredChangesDir
+    ? path.join(rootPath, configuredChangesDir)
+    : path.join(rootPath, 'openspec', 'changes');
+  const defaultSchema = readSchemaSilent(rootPath) ?? 'spec-driven';
   return {
     path: rootPath,
     changesDir,

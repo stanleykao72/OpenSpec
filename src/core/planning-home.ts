@@ -1,7 +1,7 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 
-import { readProjectConfig } from './project-config.js';
+import { readChangesDirSilent, readSchemaSilent } from '../utils/changes-dir.js';
 import { FileSystemUtils } from '../utils/file-system.js';
 
 export type PlanningHomeKind = 'repo';
@@ -64,19 +64,11 @@ export function findRepoPlanningRootSync(startPath = process.cwd()): string | nu
 }
 
 function repoPlanningHome(repoRoot: string): PlanningHome {
-  let changesDir = path.join(repoRoot, 'openspec', 'changes');
-  let defaultSchema = REPO_DEFAULT_SCHEMA;
-  try {
-    const config = readProjectConfig(repoRoot);
-    if (config?.changesDir) {
-      changesDir = path.join(repoRoot, config.changesDir);
-    }
-    if (config?.schema) {
-      defaultSchema = config.schema;
-    }
-  } catch {
-    // Unreadable config → defaults, matching getChangesDir() behavior
-  }
+  const configuredChangesDir = readChangesDirSilent(repoRoot);
+  const changesDir = configuredChangesDir
+    ? path.join(repoRoot, configuredChangesDir)
+    : path.join(repoRoot, 'openspec', 'changes');
+  const defaultSchema = readSchemaSilent(repoRoot) ?? REPO_DEFAULT_SCHEMA;
   return {
     kind: 'repo',
     root: repoRoot,

@@ -1,6 +1,8 @@
 import { mkdir } from 'node:fs/promises';
 import path from 'path';
 import { FileSystemUtils } from './file-system.js';
+import { getChangesDir } from './changes-dir.js';
+export { getChangesDir } from './changes-dir.js';
 import { writeChangeMetadata, validateSchemaName } from './change-metadata.js';
 import { formatLocalDate } from './date.js';
 import { readProjectConfig } from '../core/project-config.js';
@@ -12,28 +14,6 @@ import { isSpecsArtifactPath } from '../core/artifact-graph/outputs.js';
 import type { ChangeMetadata } from '../core/change-metadata/index.js';
 
 const DEFAULT_SCHEMA = 'spec-driven';
-const DEFAULT_CHANGES_DIR = path.join('openspec', 'changes');
-
-/**
- * Returns the changes directory path for a project.
- *
- * Reads `changesDir` from `openspec/config.yaml` if set,
- * otherwise falls back to the default `openspec/changes`.
- *
- * @param projectRoot - The root directory of the project
- * @returns Absolute path to the changes directory
- */
-export function getChangesDir(projectRoot: string): string {
-  try {
-    const config = readProjectConfig(projectRoot);
-    if (config?.changesDir) {
-      return path.join(projectRoot, config.changesDir);
-    }
-  } catch {
-    // If config read fails, use default
-  }
-  return path.join(projectRoot, DEFAULT_CHANGES_DIR);
-}
 
 /**
  * Options for creating a change.
