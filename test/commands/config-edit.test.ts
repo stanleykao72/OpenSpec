@@ -58,6 +58,15 @@ function makeFixture() {
   };
 }
 
+// Node 24 keeps passing the original environment to child processes after
+// `process.env` is replaced with another object, so change it in place.
+function restoreEnv(saved: NodeJS.ProcessEnv): void {
+  for (const key of Object.keys(process.env)) {
+    if (!(key in saved)) delete process.env[key];
+  }
+  Object.assign(process.env, saved);
+}
+
 describe('config edit', () => {
   let fixture: ReturnType<typeof makeFixture>;
   let originalEnv: NodeJS.ProcessEnv;
@@ -90,7 +99,7 @@ describe('config edit', () => {
   });
 
   afterEach(() => {
-    process.env = originalEnv;
+    restoreEnv(originalEnv);
     process.exitCode = originalExitCode;
     fs.rmSync(fixture.tempDir, { recursive: true, force: true });
     consoleErrorSpy.mockRestore();

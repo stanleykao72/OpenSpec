@@ -41,6 +41,15 @@ async function getPromptMocks(): Promise<{
 // default 10s timeout under CI contention on any platform.
 const REAL_GIT_TEST_TIMEOUT_MS = 30_000;
 
+// Node 24 keeps passing the original environment to child processes after
+// `process.env` is replaced with another object, so change it in place.
+function restoreEnv(saved: NodeJS.ProcessEnv): void {
+  for (const key of Object.keys(process.env)) {
+    if (!(key in saved)) delete process.env[key];
+  }
+  Object.assign(process.env, saved);
+}
+
 /**
  * Git lifecycle behavior of store setup, register, and doctor: the
  * initial commit, identity handling, and the read-only Git diagnostics.
@@ -80,7 +89,7 @@ describe('store git lifecycle', { timeout: REAL_GIT_TEST_TIMEOUT_MS }, () => {
   });
 
   afterEach(() => {
-    process.env = originalEnv;
+    restoreEnv(originalEnv);
     process.chdir(originalCwd);
     (process.stdin as NodeJS.ReadStream & { isTTY?: boolean }).isTTY = originalStdinTTY;
     process.exitCode = originalExitCode;
@@ -107,13 +116,12 @@ describe('store git lifecycle', { timeout: REAL_GIT_TEST_TIMEOUT_MS }, () => {
   }
 
   it('defaults to Git without prompting in interactive setup', async () => {
-    process.env = {
-      ...process.env,
+    Object.assign(process.env, {
       XDG_DATA_HOME: dataHome,
       XDG_CONFIG_HOME: configHome,
       OPENSPEC_TELEMETRY: '0',
       ...isolatedGitEnv(tempDir),
-    };
+    });
     delete process.env.OPEN_SPEC_INTERACTIVE;
     delete process.env.CI;
     process.chdir(tempDir);
